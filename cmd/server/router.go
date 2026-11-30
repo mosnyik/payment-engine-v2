@@ -183,6 +183,12 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Patch("/crypto/assets/{code}", cc.updateAsset)
 		admin.Delete("/crypto/assets/{code}", cc.deleteAsset)
 
+		// Per-currency rate settings: spread and Quidax failure alert emails.
+		rsh := &rateSettingsHandlers{rate: stores.rate, admin: stores.admin}
+		admin.Get("/rates/settings", rsh.list)
+		admin.Get("/rates/{fiat}/settings", rsh.get)
+		admin.Patch("/rates/{fiat}/settings", rsh.update)
+
 		admin.Post("/corridors", ch.createCorridor)
 		admin.Patch("/corridors/{corridorID}", ch.updateCorridor)
 		admin.Delete("/corridors/{corridorID}", ch.deleteCorridor)

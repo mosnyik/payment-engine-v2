@@ -17,7 +17,8 @@ import (
 // no gateway HMAC, no admin auth, same unauthenticated tier as /admin/login
 // and the inbound webhook routes. Publishes exactly the persisted current
 // rate (internal/rate/currentrate.go's CurrentRateJob — system_rates
-// ceiling vs. every enabled provider's quote, recomputed periodically) —
+// ceiling vs. every enabled provider's quote, recomputed periodically) with
+// the currency's configured spread applied (rate_settings) —
 // the same value LockRate locks transactions against, not a live
 // recomputation per request. Only currencies with an active corridor are
 // published: CurrentRateJob stops refreshing a currency once its last
@@ -51,7 +52,8 @@ func (h *rateHandlers) getRate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	current, err := h.rate.GetCurrentRate(r.Context(), currency)
+	// Post-spread — the exact rate LockRate would lock a transaction at.
+	quoted, err := h.rate.GetQuotedRate(r.Context(), currency)
 	if errors.Is(err, rate.ErrCurrentRateNotComputed) {
 		writeErr(w, http.StatusNotFound, notAvailable)
 		return
@@ -61,7 +63,7 @@ func (h *rateHandlers) getRate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, rateResponse{Rate: formatWithCommas(current.Rate)})
+	writeJSON(w, http.StatusOK, rateResponse{Rate: formatWithCommas(quoted.Rate)})
 }
 
 // formatWithCommas renders d as a comma-grouped decimal string —

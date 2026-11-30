@@ -276,8 +276,8 @@ func (e *testEnv) createDepositConfirmedSessionTo(t *testing.T, fiatAmount, cryp
 	}
 
 	if _, err := e.pool.Exec(ctx,
-		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, amount, tx_reference, confirmed_at)
-		 VALUES ($1, 'confirmed', 'USDT', $2, $3, now())`,
+		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, crypto_network, amount, tx_reference, confirmed_at)
+		 SELECT $1, 'confirmed', 'USDT', r.crypto_network, $2, $3, now() FROM treasury_address_reservations r WHERE r.id = $1`,
 		*sess.DepositReservationID, cryptoAmount, "tst-"+uuid.NewString(),
 	); err != nil {
 		t.Fatalf("insert confirmed deposit: %v", err)

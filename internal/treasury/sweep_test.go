@@ -55,9 +55,11 @@ func insertTestReservation(t *testing.T, pool *db.Pool, corridorID uuid.UUID, ch
 func insertConfirmedDeposit(t *testing.T, s *Store, reservationID uuid.UUID, txReference string, amount decimal.Decimal, confirmedAt time.Time) {
 	t.Helper()
 	_, err := s.pool.Exec(context.Background(),
-		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, amount, tx_reference, confirmed_at)
-		 VALUES ($1, 'confirmed', 'USDT', $2, $3, $4)`,
-		reservationID, amount, txReference, confirmedAt,
+		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, crypto_network, amount, tx_reference, confirmed_at)
+		 SELECT $1, 'confirmed', 'USDT', r.crypto_network, $2, $3, $4 FROM treasury_address_reservations r WHERE r.id = $1`,
+		// Suffixed so reruns never collide on the one-tx-one-reservation
+		// unique key (crypto_network, tx_reference).
+		reservationID, amount, txReference+"-"+uuid.NewString(), confirmedAt,
 	)
 	if err != nil {
 		t.Fatalf("insert confirmed deposit: %v", err)

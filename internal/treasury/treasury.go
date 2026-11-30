@@ -49,6 +49,10 @@ type AddressReservation struct {
 	Status            string
 	ReservedAt        time.Time
 	ReleasedAt        *time.Time
+	// ExpectedAmount is the crypto amount the session asked the depositor
+	// to send — what the watcher ranks candidate transactions against.
+	// nil when the reservation was made without a quote.
+	ExpectedAmount *decimal.Decimal
 }
 
 // DepositInstructions is the caller-facing shape returned by
@@ -246,7 +250,12 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 			lastErr = err
 			continue
 		}
-		return s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr)
+		var expected *decimal.Decimal
+		if len(requests) > 0 && requests[0].Amount.IsPositive() {
+			amount := requests[0].Amount
+			expected = &amount
+		}
+		return s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
 	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("%w: last error: %v", ErrNoProviderAvailable, lastErr)
@@ -254,7 +263,7 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 	return nil, ErrNoProviderAvailable
 }
 
-func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uuid.UUID, provider CollectionProvider, cryptoAsset, cryptoNetwork string, addr ProviderAddress) (*AddressReservation, error) {
+func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uuid.UUID, provider CollectionProvider, cryptoAsset, cryptoNetwork string, addr ProviderAddress, expectedAmount *decimal.Decimal) (*AddressReservation, error) {
 	r := &AddressReservation{
 		Amount:            addr.Amount,
 		ExpiresAt:         addr.ExpiresAt,
@@ -269,15 +278,16 @@ func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uui
 		ProviderReference: addr.ProviderReference,
 		Status:            "reserved",
 		ReservedAt:        time.Now(),
+		ExpectedAmount:    expectedAmount,
 	}
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO treasury_address_reservations
 		   (tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		    address, address_tag, provider_reference, status, reserved_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		    address, address_tag, provider_reference, status, reserved_at, expected_amount)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		 RETURNING id`,
 		r.TenantID, r.CorridorID, r.ProviderName, string(r.CustodyType), r.CryptoAsset, r.CryptoNetwork,
-		r.Address, r.AddressTag, r.ProviderReference, r.Status, r.ReservedAt,
+		r.Address, r.AddressTag, r.ProviderReference, r.Status, r.ReservedAt, r.ExpectedAmount,
 	).Scan(&r.ID)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: persist reservation: %w", err)
@@ -292,11 +302,11 @@ func (s *Store) GetReservation(ctx context.Context, id uuid.UUID) (*AddressReser
 	r.ID = id
 	err := s.pool.QueryRow(ctx,
 		`SELECT tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		        address, address_tag, provider_reference, status, reserved_at, released_at
+		        address, address_tag, provider_reference, status, reserved_at, released_at, expected_amount
 		 FROM treasury_address_reservations WHERE id = $1`,
 		id,
 	).Scan(&r.TenantID, &r.CorridorID, &r.ProviderName, &custodyType, &r.CryptoAsset, &r.CryptoNetwork,
-		&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt)
+		&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt, &r.ExpectedAmount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReservationNotFound
 	}

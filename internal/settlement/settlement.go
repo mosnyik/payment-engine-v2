@@ -52,7 +52,7 @@ const (
 
 // Retry policy constants (ARCHITECTURE.md §8's "Settlement retry policy") —
 // compiled-in design decisions, not ops knobs, same convention as
-// session.SessionTTL and rate.slippageBuffer.
+// session.SessionTTL and rate.DefaultLockTTL.
 const (
 	MaxAutoRetryAttempts = 3
 	ConfirmationTimeout  = 10 * time.Minute

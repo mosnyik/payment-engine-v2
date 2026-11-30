@@ -50,7 +50,7 @@ const (
 
 // SessionTTL is the hard pre-deposit expiry / post-deposit SLA line
 // (ARCHITECTURE.md §8's "one firm 30-minute promise") — a fixed design
-// decision, not an ops knob, same convention as rate.slippageBuffer.
+// decision, not an ops knob, same convention as rate.DefaultLockTTL.
 const SessionTTL = 30 * time.Minute
 
 var (

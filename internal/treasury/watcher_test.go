@@ -245,11 +245,23 @@ type fakeChainWatcherClient struct {
 	txs []ChainTransaction
 	tip int64
 	err error
+	// address, when set, scopes txs to that one address — every other
+	// address reports nothing. Without it, any other open reservation
+	// in the shared test database would see (and could claim) these txs.
+	address string
+	// byAddress, when set, overrides txs/address with per-address lists.
+	byAddress map[string][]ChainTransaction
 }
 
 func (f *fakeChainWatcherClient) ListIncomingTransactions(ctx context.Context, address string) ([]ChainTransaction, error) {
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.byAddress != nil {
+		return f.byAddress[address], nil
+	}
+	if f.address != "" && address != f.address {
+		return nil, nil
 	}
 	return f.txs, nil
 }
@@ -282,15 +294,17 @@ func TestWatcher_PollOnce_ConfirmsWhenThresholdMet(t *testing.T) {
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	deposit1TxID := "0xdeposit1-" + uuid.NewString()
 
 	w := &Watcher{
 		store:        s,
 		pollInterval: time.Second,
 		clients: map[wallet.Chain]chainWatcherClient{
 			wallet.Ethereum: &fakeChainWatcherClient{
-				tip: 1000,
+				tip:     1000,
+				address: addr,
 				txs: []ChainTransaction{
-					{TxID: "0xdeposit1", CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 988},
+					{TxID: deposit1TxID, CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 988, BlockTime: time.Now()},
 				},
 			},
 		},
@@ -299,7 +313,7 @@ func TestWatcher_PollOnce_ConfirmsWhenThresholdMet(t *testing.T) {
 	w.pollOnce(ctx)
 
 	var status string
-	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = '0xdeposit1'`).Scan(&status); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = $1`, deposit1TxID).Scan(&status); err != nil {
 		t.Fatalf("find deposit: %v", err)
 	}
 	// tip 1000 - blockHeight 988 + 1 = 13 confirmations >= minConfirmations 12
@@ -332,15 +346,17 @@ func TestWatcher_PollOnce_DetectedBelowThreshold(t *testing.T) {
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	deposit2TxID := "0xdeposit2-" + uuid.NewString()
 
 	w := &Watcher{
 		store:        s,
 		pollInterval: time.Second,
 		clients: map[wallet.Chain]chainWatcherClient{
 			wallet.Ethereum: &fakeChainWatcherClient{
-				tip: 1000,
+				tip:     1000,
+				address: addr,
 				txs: []ChainTransaction{
-					{TxID: "0xdeposit2", CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 995},
+					{TxID: deposit2TxID, CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 995, BlockTime: time.Now()},
 				},
 			},
 		},
@@ -349,7 +365,7 @@ func TestWatcher_PollOnce_DetectedBelowThreshold(t *testing.T) {
 	w.pollOnce(ctx)
 
 	var status string
-	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = '0xdeposit2'`).Scan(&status); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = $1`, deposit2TxID).Scan(&status); err != nil {
 		t.Fatalf("find deposit: %v", err)
 	}
 	// tip 1000 - blockHeight 995 + 1 = 6 confirmations < minConfirmations 12
@@ -388,6 +404,7 @@ func TestWatcher_PollOnce_NeverSweepsTenantProvidedReservation(t *testing.T) {
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	tenanttx1TxID := "0xtenanttx1-" + uuid.NewString()
 
 	sweeper := NewSweeper(s, SweepConfig{}, nil, nil, nil)
 	w := &Watcher{
@@ -396,9 +413,10 @@ func TestWatcher_PollOnce_NeverSweepsTenantProvidedReservation(t *testing.T) {
 		sweeper:      sweeper,
 		clients: map[wallet.Chain]chainWatcherClient{
 			wallet.Ethereum: &fakeChainWatcherClient{
-				tip: 1000,
+				tip:     1000,
+				address: "0x1111111111111111111111111111111111111111",
 				txs: []ChainTransaction{
-					{TxID: "0xtenanttx1", CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 988},
+					{TxID: tenanttx1TxID, CryptoAsset: "ETH", Amount: decimal.New(2, 0), Confirmed: true, BlockHeight: 988, BlockTime: time.Now()},
 				},
 			},
 		},
@@ -407,7 +425,7 @@ func TestWatcher_PollOnce_NeverSweepsTenantProvidedReservation(t *testing.T) {
 	w.pollOnce(ctx)
 
 	var status string
-	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = '0xtenanttx1'`).Scan(&status); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE tx_reference = $1`, tenanttx1TxID).Scan(&status); err != nil {
 		t.Fatalf("find deposit: %v", err)
 	}
 	if status != "confirmed" {
@@ -450,6 +468,7 @@ func TestWatcher_PollOnce_IgnoresDustDeposit(t *testing.T) {
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	dust1TxID := "0xdust1-" + uuid.NewString()
 
 	w := &Watcher{
 		store:        s,
@@ -457,9 +476,10 @@ func TestWatcher_PollOnce_IgnoresDustDeposit(t *testing.T) {
 		clients: map[wallet.Chain]chainWatcherClient{
 			// 0.00005 ETH, below dustThreshold[wallet.Ethereum] (0.0001).
 			wallet.Ethereum: &fakeChainWatcherClient{
-				tip: 1000,
+				tip:     1000,
+				address: addr,
 				txs: []ChainTransaction{
-					{TxID: "0xdust1", CryptoAsset: "ETH", Amount: decimal.New(5, -5), Confirmed: true, BlockHeight: 988},
+					{TxID: dust1TxID, CryptoAsset: "ETH", Amount: decimal.New(5, -5), Confirmed: true, BlockHeight: 988, BlockTime: time.Now()},
 				},
 			},
 		},
@@ -475,7 +495,7 @@ func TestWatcher_PollOnce_IgnoresDustDeposit(t *testing.T) {
 	// only cares that it was never recorded against the reservation it
 	// itself created.
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = '0xdust1'`, reservationID).Scan(&count); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = $2`, reservationID, dust1TxID).Scan(&count); err != nil {
 		t.Fatalf("count deposits: %v", err)
 	}
 	if count != 0 {
@@ -511,6 +531,7 @@ func TestWatcher_PollOnce_IgnoresWrongAssetDeposit(t *testing.T) {
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	wrongasset1TxID := "0xwrongasset1-" + uuid.NewString()
 
 	w := &Watcher{
 		store:        s,
@@ -518,9 +539,10 @@ func TestWatcher_PollOnce_IgnoresWrongAssetDeposit(t *testing.T) {
 		clients: map[wallet.Chain]chainWatcherClient{
 			// Reservation expects ETH; this transaction reports USDT.
 			wallet.Ethereum: &fakeChainWatcherClient{
-				tip: 1000,
+				tip:     1000,
+				address: addr,
 				txs: []ChainTransaction{
-					{TxID: "0xwrongasset1", CryptoAsset: "USDT", Amount: decimal.New(250, 0), Confirmed: true, BlockHeight: 988},
+					{TxID: wrongasset1TxID, CryptoAsset: "USDT", Amount: decimal.New(250, 0), Confirmed: true, BlockHeight: 988, BlockTime: time.Now()},
 				},
 			},
 		},
@@ -531,7 +553,7 @@ func TestWatcher_PollOnce_IgnoresWrongAssetDeposit(t *testing.T) {
 	// Scoped by reservation_id — see the dust test's comment above on why
 	// a bare tx_reference count isn't safe against the shared test database.
 	var count int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = '0xwrongasset1'`, reservationID).Scan(&count); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = $2`, reservationID, wrongasset1TxID).Scan(&count); err != nil {
 		t.Fatalf("count deposits: %v", err)
 	}
 	if count != 0 {
@@ -568,13 +590,15 @@ func TestWatcher_PollOnce_RBFEnabledBitcoinRequiresExtraConfirmations(t *testing
 		t.Fatalf("insert reservation: %v", err)
 	}
 	releaseReservationOnCleanup(t, s, reservationID)
+	btcrbf1ID := "btcrbf1-" + uuid.NewString()
 
 	client := &fakeChainWatcherClient{
-		tip: 1000,
+		tip:     1000,
+		address: addr,
 		txs: []ChainTransaction{
 			// tip 1000 - blockHeight 1000 + 1 = 1 confirmation: clears the
 			// chain's own min (1) but not the RBF floor (3).
-			{TxID: "btcrbf1", CryptoAsset: "BTC", Amount: decimal.New(1, -3), Confirmed: true, BlockHeight: 1000, IsRBF: true},
+			{TxID: btcrbf1ID, CryptoAsset: "BTC", Amount: decimal.New(1, -3), Confirmed: true, BlockHeight: 1000, IsRBF: true, BlockTime: time.Now()},
 		},
 	}
 	w := &Watcher{
@@ -591,7 +615,7 @@ func TestWatcher_PollOnce_RBFEnabledBitcoinRequiresExtraConfirmations(t *testing
 	// used across repeated runs of this test can otherwise match a stale
 	// row left by an earlier run's own reservation.
 	var status string
-	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = 'btcrbf1'`, reservationID).Scan(&status); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = $2`, reservationID, btcrbf1ID).Scan(&status); err != nil {
 		t.Fatalf("find deposit: %v", err)
 	}
 	if status != "detected" {
@@ -602,7 +626,7 @@ func TestWatcher_PollOnce_RBFEnabledBitcoinRequiresExtraConfirmations(t *testing
 	client.txs[0].BlockHeight = 998
 	w.pollOnce(ctx)
 
-	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = 'btcrbf1'`, reservationID).Scan(&status); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT status FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = $2`, reservationID, btcrbf1ID).Scan(&status); err != nil {
 		t.Fatalf("find deposit: %v", err)
 	}
 	if status != "confirmed" {

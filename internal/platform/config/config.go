@@ -136,7 +136,7 @@ type LedgerConfig struct {
 // SessionConfig is Phase 5's session module's operational tuning. The
 // 30-minute TTL/SLA line itself is a fixed design decision (ARCHITECTURE.md
 // §8), not an ops knob — only how often the background sweep checks for it
-// is configurable here, same split rate.slippageBuffer/DefaultLockTTL draws.
+// is configurable here, same split rate.DefaultLockTTL draws.
 type SessionConfig struct {
 	TTLCheckInterval time.Duration // default 30s
 }

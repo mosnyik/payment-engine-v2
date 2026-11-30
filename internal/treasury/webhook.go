@@ -155,6 +155,18 @@ func classifyBushaDeposit(payload bushaWebhookPayload) (string, bool, error) {
 // when this call actually changed something, never on a redelivered
 // duplicate) are atomic — Phase 5's session module is the consumer.
 func (s *Store) recordDepositTransition(ctx context.Context, reservationID uuid.UUID, status string, amount decimal.Decimal, txReference string, rawPayload []byte) error {
+	_, err := s.claimDepositTransition(ctx, reservationID, status, amount, txReference, nil, rawPayload)
+	return err
+}
+
+// claimDepositTransition is recordDepositTransition plus the
+// one-transaction-one-reservation rule: treasury_deposits is unique on
+// (crypto_network, tx_reference), so a transaction already recorded against
+// a different reservation is never inserted again. claimed reports whether
+// this reservation owns txReference after the call — false means another
+// reservation got there first and nothing was written. blockTime is when
+// the transaction was mined (nil when the source doesn't say, e.g. Busha).
+func (s *Store) claimDepositTransition(ctx context.Context, reservationID uuid.UUID, status string, amount decimal.Decimal, txReference string, blockTime *time.Time, rawPayload []byte) (claimed bool, err error) {
 	var detectedAt, confirmedAt *time.Time
 	now := time.Now()
 	if status == "confirmed" {
@@ -165,13 +177,28 @@ func (s *Store) recordDepositTransition(ctx context.Context, reservationID uuid.
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("treasury: begin deposit transition: %w", err)
+		return false, fmt.Errorf("treasury: begin deposit transition: %w", err)
 	}
 	defer tx.Rollback(ctx) // no-op once committed
 
-	inserted, err := s.insertDepositIfAbsent(ctx, tx, reservationID, status, amount, txReference, detectedAt, confirmedAt, rawPayload)
+	inserted, err := s.insertDepositIfAbsent(ctx, tx, reservationID, status, amount, txReference, blockTime, detectedAt, confirmedAt, rawPayload)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if !inserted {
+		// Either this reservation already holds the row (a redelivery, or
+		// detected -> confirmed below), or another reservation claimed the
+		// transaction. Only the first case may go on.
+		var owned bool
+		if err := tx.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM treasury_deposits WHERE reservation_id = $1 AND tx_reference = $2)`,
+			reservationID, txReference,
+		).Scan(&owned); err != nil {
+			return false, fmt.Errorf("treasury: check deposit owner: %w", err)
+		}
+		if !owned {
+			return false, nil
+		}
 	}
 
 	transitioned := inserted
@@ -184,7 +211,7 @@ func (s *Store) recordDepositTransition(ctx context.Context, reservationID uuid.
 			reservationID, txReference, now, amount, rawPayload,
 		)
 		if err != nil {
-			return fmt.Errorf("treasury: confirm deposit: %w", err)
+			return false, fmt.Errorf("treasury: confirm deposit: %w", err)
 		}
 		transitioned = tag.RowsAffected() > 0
 	}
@@ -199,7 +226,7 @@ func (s *Store) recordDepositTransition(ctx context.Context, reservationID uuid.
 			"amount":       amount.String(),
 		})
 		if err != nil {
-			return fmt.Errorf("treasury: marshal deposit event payload: %w", err)
+			return false, fmt.Errorf("treasury: marshal deposit event payload: %w", err)
 		}
 		if err := s.bus.Publish(ctx, tx, eventbus.Event{
 			EventType:     eventType,
@@ -207,11 +234,14 @@ func (s *Store) recordDepositTransition(ctx context.Context, reservationID uuid.
 			AggregateID:   reservationID,
 			Payload:       payload,
 		}); err != nil {
-			return fmt.Errorf("treasury: publish deposit event: %w", err)
+			return false, fmt.Errorf("treasury: publish deposit event: %w", err)
 		}
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("treasury: commit deposit transition: %w", err)
+	}
+	return true, nil
 }
 
 func (s *Store) findReservationByProviderReference(ctx context.Context, providerReference string) (uuid.UUID, error) {
@@ -231,14 +261,18 @@ func (s *Store) findReservationByProviderReference(ctx context.Context, provider
 	return id, nil
 }
 
-func (s *Store) insertDepositIfAbsent(ctx context.Context, tx pgx.Tx, reservationID uuid.UUID, status string, amount decimal.Decimal, txReference string, detectedAt, confirmedAt *time.Time, rawPayload []byte) (bool, error) {
+// insertDepositIfAbsent inserts one deposit row unless it conflicts with
+// either unique key: (reservation_id, tx_reference) for a redelivery, or
+// (crypto_network, tx_reference) for a transaction another reservation
+// already claimed. The caller tells the two apart.
+func (s *Store) insertDepositIfAbsent(ctx context.Context, tx pgx.Tx, reservationID uuid.UUID, status string, amount decimal.Decimal, txReference string, blockTime, detectedAt, confirmedAt *time.Time, rawPayload []byte) (bool, error) {
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO treasury_deposits
-		   (reservation_id, status, crypto_asset, amount, tx_reference, provider_payload, detected_at, confirmed_at)
-		 SELECT $1, $2, r.crypto_asset, $3, $4, $5, $6, $7
+		   (reservation_id, status, crypto_asset, crypto_network, amount, tx_reference, provider_payload, detected_at, confirmed_at, block_time)
+		 SELECT $1, $2, r.crypto_asset, r.crypto_network, $3, $4, $5, $6, $7, $8
 		 FROM treasury_address_reservations r WHERE r.id = $1
-		 ON CONFLICT (reservation_id, tx_reference) DO NOTHING`,
-		reservationID, status, amount, txReference, rawPayload, detectedAt, confirmedAt,
+		 ON CONFLICT DO NOTHING`,
+		reservationID, status, amount, txReference, rawPayload, detectedAt, confirmedAt, blockTime,
 	)
 	if err != nil {
 		return false, fmt.Errorf("treasury: insert deposit: %w", err)
