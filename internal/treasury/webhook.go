@@ -206,9 +206,10 @@ func (s *Store) claimDepositTransition(ctx context.Context, reservationID uuid.U
 		// The row already existed (created by an earlier 'detected' write) and
 		// this call confirms it — compare-and-set, never a blind write.
 		tag, err := tx.Exec(ctx,
-			`UPDATE treasury_deposits SET status = 'confirmed', confirmed_at = $3, amount = $4, provider_payload = $5, updated_at = now()
+			`UPDATE treasury_deposits SET status = 'confirmed', confirmed_at = $3, amount = $4, provider_payload = $5,
+			        block_time = COALESCE(block_time, $6), updated_at = now()
 			 WHERE reservation_id = $1 AND tx_reference = $2 AND status = 'detected'`,
-			reservationID, txReference, now, amount, rawPayload,
+			reservationID, txReference, now, amount, rawPayload, blockTime,
 		)
 		if err != nil {
 			return false, fmt.Errorf("treasury: confirm deposit: %w", err)

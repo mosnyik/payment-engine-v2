@@ -195,6 +195,7 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Put("/corridors/{corridorID}/providers", ch.replaceProviders)
 		admin.Post("/tenants/{tenantID}/webhook", h.setWebhookURL)
 		admin.Post("/sessions/{sessionID}/resolve", h.resolveSessionHold)
+		admin.Post("/sessions/{sessionID}/deposit-review", h.resolveDepositReview)
 		admin.Get("/settlements", sth.listSettlements)
 		admin.Post("/settlements/{settlementID}/retry", sth.retrySettlement)
 		admin.Post("/settlements/reversals/{reversalID}/resolve", sth.resolveReversal)

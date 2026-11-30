@@ -40,6 +40,7 @@ const (
 	StatusPending          Status = "pending"
 	StatusExpired          Status = "expired"
 	StatusDepositDetected  Status = "deposit_detected"
+	StatusDepositReview    Status = "deposit_review" // Bitcoin payment replaced by fee; ops decide (ResolveDepositReview)
 	StatusDepositConfirmed Status = "deposit_confirmed"
 	StatusSettling         Status = "settling"
 	StatusSettled          Status = "settled"
@@ -414,6 +415,79 @@ func (s *Store) ResolveComplianceHold(ctx context.Context, sessionID, adminID uu
 		return nil, fmt.Errorf("session: get corridor: %w", err)
 	}
 	return s.transitionToPending(ctx, sessionID, sess.TenantID, corr, StatusComplianceHold)
+}
+
+// ErrNotInDepositReview means ResolveDepositReview was called against a
+// session that isn't waiting on a replace-by-fee verdict.
+var ErrNotInDepositReview = errors.New("session: not in deposit_review")
+
+// ResolveDepositReview records ops' verdict on a session whose Bitcoin
+// payment was replaced by fee (deposit_review). Accept: the reservation
+// follows the replacing transaction (which must pay the session's deposit
+// address — treasury.ErrReplacementNotToAddress otherwise) and the session
+// returns to deposit_detected, confirming and settling on what the
+// replacement paid. Reject: the session is rejected and its deposit
+// address released. The verdict, the transition and the event commit
+// together.
+func (s *Store) ResolveDepositReview(ctx context.Context, sessionID, adminID uuid.UUID, accept bool, reason string) (*Session, error) {
+	current, err := s.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if current.Status != StatusDepositReview || current.DepositReservationID == nil {
+		return nil, ErrNotInDepositReview
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("session: begin resolve deposit review: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := s.treasuryStore.ResolveReplacedDeposit(ctx, tx, *current.DepositReservationID, adminID, accept, reason); err != nil {
+		return nil, err
+	}
+
+	to, eventType := StatusRejected, "session.deposit_rejected"
+	if accept {
+		to, eventType = StatusDepositDetected, "session.deposit_review_accepted"
+	}
+	sess, err := scanSession(tx.QueryRow(ctx,
+		`UPDATE sessions SET status = $3, updated_at = now()
+		 WHERE id = $1 AND status = $2
+		 RETURNING `+sessionColumns,
+		sessionID, string(StatusDepositReview), string(to),
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotInDepositReview
+	}
+	if err != nil {
+		return nil, fmt.Errorf("session: resolve deposit review: %w", err)
+	}
+
+	if s.bus != nil {
+		payload, err := json.Marshal(map[string]string{
+			"reservation_id": current.DepositReservationID.String(),
+			"tenant_id":      sess.TenantID.String(),
+			"reason":         reason,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("session: marshal %s payload: %w", eventType, err)
+		}
+		if err := s.bus.Publish(ctx, tx, eventbus.Event{
+			EventType:     eventType,
+			AggregateType: "session",
+			AggregateID:   sessionID,
+			Payload:       payload,
+		}); err != nil {
+			return nil, fmt.Errorf("session: publish %s: %w", eventType, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("session: commit resolve deposit review: %w", err)
+	}
+	return sess, nil
 }
 
 // casTransition is the shared shape for a plain state transition that

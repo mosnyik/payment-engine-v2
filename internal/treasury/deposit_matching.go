@@ -19,7 +19,12 @@ package treasury
 //     the reservation's confirmed amount through the rate lock, so an
 //     underpaid deposit settles the smaller fiat value.
 //  5. Never switch: once a reservation has a transaction, the watcher only
-//     follows that hash (see pollOnce).
+//     follows that hash (see pollOnce). The one exception is a Bitcoin
+//     replace-by-fee replacement ops have accepted (rbf_review.go).
+//
+// An unmined (mempool) transaction has no block time, so its place in the
+// payment window is judged by when the watcher first saw it at the address
+// (treasury_tx_sightings) instead.
 
 import (
 	"context"
@@ -67,14 +72,25 @@ func checkAmountMatch(amount, expected decimal.Decimal) amountMatch {
 	}
 }
 
-// withinPaymentWindow reports whether tx was mined late enough to belong
-// to a reservation made at reservedAt. An unmined tx (zero BlockTime)
-// never qualifies — it is matched once it has a block time.
+// matchTime is when tx reached the address for payment-window purposes:
+// its block time once mined, otherwise when the watcher first saw it in
+// the mempool. Zero when neither is known.
+func (tx ChainTransaction) matchTime() time.Time {
+	if !tx.BlockTime.IsZero() {
+		return tx.BlockTime
+	}
+	return tx.SeenAt
+}
+
+// withinPaymentWindow reports whether tx arrived late enough to belong to
+// a reservation made at reservedAt — mined, or (unmined) first seen, at or
+// after it. A tx with neither time never qualifies.
 func withinPaymentWindow(tx ChainTransaction, reservedAt time.Time) bool {
-	if tx.BlockTime.IsZero() {
+	t := tx.matchTime()
+	if t.IsZero() {
 		return false
 	}
-	return !tx.BlockTime.Before(reservedAt.Add(-paymentWindowSkew))
+	return !t.Before(reservedAt.Add(-paymentWindowSkew))
 }
 
 // rankDepositCandidates orders candidates best-first: acceptable amounts
@@ -98,41 +114,98 @@ func rankDepositCandidates(candidates []ChainTransaction, expected *decimal.Deci
 				return aDiff.LessThan(bDiff)
 			}
 		}
-		if !a.BlockTime.Equal(b.BlockTime) {
-			return a.BlockTime.Before(b.BlockTime)
+		if at, bt := a.matchTime(), b.matchTime(); !at.Equal(bt) {
+			return at.Before(bt)
 		}
 		return a.TxID < b.TxID
 	})
 	return out
 }
 
-// matchedDepositTx returns the transaction already recorded against a
-// reservation, or "" if none. The watcher records at most one per
-// reservation, so the earliest row is the match.
-func (s *Store) matchedDepositTx(ctx context.Context, reservationID uuid.UUID) (string, error) {
-	var txRef string
+// matchedDeposit is the deposit row a reservation currently follows.
+type matchedDeposit struct {
+	TxRef             string
+	Status            string
+	Payload           []byte
+	ReplacedByTx      *string
+	ReplacementAmount *decimal.Decimal
+	ReviewVerdict     *string
+}
+
+// currentDeposit returns the deposit a reservation currently follows, or
+// nil if it has none. A reservation normally has one row; an accepted
+// replace-by-fee replacement adds a newer one, so the latest row is the
+// current one.
+func (s *Store) currentDeposit(ctx context.Context, reservationID uuid.UUID) (*matchedDeposit, error) {
+	var d matchedDeposit
 	err := s.pool.QueryRow(ctx,
-		`SELECT tx_reference FROM treasury_deposits WHERE reservation_id = $1 ORDER BY created_at LIMIT 1`,
+		`SELECT tx_reference, status, provider_payload, replaced_by_tx, replacement_amount, review_verdict
+		 FROM treasury_deposits WHERE reservation_id = $1 ORDER BY created_at DESC, id LIMIT 1`,
 		reservationID,
-	).Scan(&txRef)
+	).Scan(&d.TxRef, &d.Status, &d.Payload, &d.ReplacedByTx, &d.ReplacementAmount, &d.ReviewVerdict)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("treasury: get matched deposit: %w", err)
+		return nil, fmt.Errorf("treasury: get matched deposit: %w", err)
 	}
-	return txRef, nil
+	return &d, nil
+}
+
+// recordSightings notes the first time the watcher saw each of txs at
+// address and returns those first-seen times by txid.
+func (s *Store) recordSightings(ctx context.Context, network, address string, txs []ChainTransaction) (map[string]time.Time, error) {
+	if len(txs) == 0 {
+		return map[string]time.Time{}, nil
+	}
+	refs := make([]string, 0, len(txs))
+	for _, tx := range txs {
+		refs = append(refs, tx.TxID)
+	}
+	rows, err := s.pool.Query(ctx,
+		`WITH ins AS (
+		   INSERT INTO treasury_tx_sightings (crypto_network, address, tx_reference)
+		   SELECT $1, $2, unnest($3::text[])
+		   ON CONFLICT DO NOTHING
+		   RETURNING tx_reference, first_seen_at
+		 )
+		 SELECT tx_reference, first_seen_at FROM ins
+		 UNION ALL
+		 SELECT tx_reference, first_seen_at FROM treasury_tx_sightings
+		 WHERE crypto_network = $1 AND address = $2 AND tx_reference = ANY($3)`,
+		network, address, refs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: record tx sightings: %w", err)
+	}
+	defer rows.Close()
+	seen := make(map[string]time.Time, len(refs))
+	for rows.Next() {
+		var ref string
+		var at time.Time
+		if err := rows.Scan(&ref, &at); err != nil {
+			return nil, fmt.Errorf("treasury: scan tx sighting: %w", err)
+		}
+		seen[ref] = at
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("treasury: record tx sightings: %w", err)
+	}
+	return seen, nil
 }
 
 // claimedTxRefs returns which of txs some reservation has already
-// recorded on network — those can never be matched again.
+// recorded on network, or which replaced a reservation's deposit (those
+// wait on an ops verdict) — none of them can be matched again.
 func (s *Store) claimedTxRefs(ctx context.Context, network string, txs []ChainTransaction) (map[string]bool, error) {
 	refs := make([]string, 0, len(txs))
 	for _, tx := range txs {
 		refs = append(refs, tx.TxID)
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT tx_reference FROM treasury_deposits WHERE crypto_network = $1 AND tx_reference = ANY($2)`,
+		`SELECT tx_reference FROM treasury_deposits WHERE crypto_network = $1 AND tx_reference = ANY($2)
+		 UNION
+		 SELECT replaced_by_tx FROM treasury_deposits WHERE crypto_network = $1 AND replaced_by_tx = ANY($2)`,
 		network, refs,
 	)
 	if err != nil {

@@ -49,8 +49,20 @@ type ChainTransaction struct {
 	// BlockTime is when the transaction was mined; zero while it is still
 	// unmined. The payment-window rule (deposit_matching.go) only accepts a
 	// transaction mined after its reservation was made, so an unmined one
-	// is never matched until it has a block time.
+	// is matched on SeenAt instead.
 	BlockTime time.Time
+
+	// SeenAt is when the watcher first saw this transaction at the address
+	// (treasury_tx_sightings) — filled in by pollOnce, not by the chain
+	// clients. It stands in for BlockTime in the payment-window rule while
+	// the transaction is unmined.
+	SeenAt time.Time
+
+	// Inputs are the outputs this transaction spends — Bitcoin only. Kept
+	// in the deposit's stored payload so a replace-by-fee replacement
+	// (another transaction spending one of them) can be detected after the
+	// original disappears (rbf_review.go).
+	Inputs []TxInput `json:",omitempty"`
 }
 
 // dustThreshold is the minimum deposit amount per chain pollOnce will act
@@ -81,6 +93,9 @@ type Watcher struct {
 	pollInterval     time.Duration
 	clients          map[wallet.Chain]chainWatcherClient
 	minConfirmations map[wallet.Chain]int
+	// opsAlerter, when set, pages ops when a matched Bitcoin deposit is
+	// replaced by fee (rbf_review.go). Optional, best-effort.
+	opsAlerter OpsAlerter
 	// sweeper is optional — when set, a volatile-asset deposit triggers an
 	// immediate sweep as soon as it's confirmed (see pollOnce). Stable
 	// assets never sweep from here; they're picked up by
@@ -178,7 +193,7 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 
 		// Fake-token / wrong-asset and dust filtering happen first, so
 		// neither can ever be matched to a reservation.
-		var eligible []ChainTransaction
+		eligible := make([]ChainTransaction, 0, len(txs))
 		for _, tx := range txs {
 			// Only accept a transaction carrying exactly the asset this
 			// reservation was issued for. A client's own query already
@@ -197,19 +212,39 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 			eligible = append(eligible, tx)
 		}
 
+		// First-seen times stand in for the block time of unmined
+		// transactions in the payment-window rule.
+		seen, err := w.store.recordSightings(ctx, r.CryptoNetwork, r.Address, eligible)
+		if err != nil {
+			log.Printf("treasury: watcher: record sightings for reservation %s: %v", r.ID, err)
+			continue
+		}
+		for i := range eligible {
+			eligible[i].SeenAt = seen[eligible[i].TxID]
+		}
+
 		// Once a reservation has its transaction it never switches to
 		// another one: only that same hash is followed to confirmation. If
 		// the explorer's index lags and the hash is missing from this
 		// listing, wait for the next poll rather than look elsewhere.
-		matched, err := w.store.matchedDepositTx(ctx, r.ID)
+		matched, err := w.store.currentDeposit(ctx, r.ID)
 		if err != nil {
 			log.Printf("treasury: watcher: load matched deposit for reservation %s: %v", r.ID, err)
 			continue
 		}
-		if matched != "" {
-			tx, ok := findTx(eligible, matched)
+		if matched != nil && matched.Status == "replaced" {
+			// Replaced by fee: wait for, or act on, the ops verdict.
+			w.followReplacedDeposit(ctx, chain, tip, r, matched, eligible)
+			continue
+		}
+		if matched != nil {
+			tx, ok := findTx(eligible, matched.TxRef)
 			if !ok {
-				log.Printf("treasury: watcher: matched tx %s for reservation %s not in %s listing yet; will recheck", matched, r.ID, chain)
+				// Either the explorer's index lags (wait), or an unmined
+				// Bitcoin payment was replaced by fee (rbf_review.go).
+				if !w.checkReplaced(ctx, chain, client, r, matched, eligible) {
+					log.Printf("treasury: watcher: matched tx %s for reservation %s not in %s listing yet; will recheck", matched.TxRef, r.ID, chain)
+				}
 				continue
 			}
 			if _, err := w.recordDeposit(ctx, chain, tip, r, tx); err != nil {
@@ -218,8 +253,9 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 			continue
 		}
 
-		// No transaction yet: take the best one mined inside the payment
-		// window that no other reservation has claimed.
+		// No transaction yet: take the best one inside the payment window
+		// (mined, or first seen in the mempool, after the reservation) that
+		// no other reservation has claimed.
 		var inWindow []ChainTransaction
 		for _, tx := range eligible {
 			if withinPaymentWindow(tx, r.ReservedAt) {
@@ -368,6 +404,8 @@ type blockstreamTx struct {
 		BlockTime   int64 `json:"block_time"` // unix seconds; absent while unconfirmed
 	} `json:"status"`
 	Vin []struct {
+		TxID string `json:"txid"`
+		Vout uint32 `json:"vout"`
 		// Sequence below 0xFFFFFFFE (BIP125) signals this input opts into
 		// replace-by-fee — see isRBFEnabled below.
 		Sequence uint32 `json:"sequence"`
@@ -419,9 +457,38 @@ func (c *blockstreamClient) ListIncomingTransactions(ctx context.Context, addres
 			BlockHeight: tx.Status.BlockHeight,
 			IsRBF:       tx.isRBFEnabled(),
 			BlockTime:   unixSecondsOrZero(tx.Status.BlockTime),
+			Inputs:      tx.inputs(),
 		})
 	}
 	return out, nil
+}
+
+func (tx blockstreamTx) inputs() []TxInput {
+	out := make([]TxInput, 0, len(tx.Vin))
+	for _, vin := range tx.Vin {
+		if vin.TxID == "" {
+			continue
+		}
+		out = append(out, TxInput{TxID: vin.TxID, Vout: vin.Vout})
+	}
+	return out
+}
+
+// SpentBy reports which transaction spends output vout of txid, if any —
+// Esplora's /tx/{txid}/outspend/{vout}, mempool included.
+func (c *blockstreamClient) SpentBy(ctx context.Context, txid string, vout uint32) (string, bool, error) {
+	body, err := c.get(ctx, fmt.Sprintf("/tx/%s/outspend/%d", txid, vout))
+	if err != nil {
+		return "", false, err
+	}
+	var out struct {
+		Spent bool   `json:"spent"`
+		TxID  string `json:"txid"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", false, fmt.Errorf("treasury: parse blockstream outspend response: %w", err)
+	}
+	return out.TxID, out.Spent, nil
 }
 
 type blockstreamUTXO struct {

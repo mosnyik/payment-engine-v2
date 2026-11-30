@@ -23,6 +23,51 @@ func (s *Store) RegisterEventHandlers() {
 	}
 	s.bus.Subscribe("treasury.deposit_detected", s.handleDepositDetected)
 	s.bus.Subscribe("treasury.deposit_confirmed", s.handleDepositConfirmed)
+	s.bus.Subscribe("treasury.deposit_replaced", s.handleDepositReplaced)
+}
+
+// handleDepositReplaced holds the session for ops review: its detected
+// Bitcoin payment was replaced by fee before being mined (see
+// internal/treasury/rbf_review.go). From pending too, in case the
+// deposit_detected event hasn't been handled yet. session.deposit_review
+// carries the treasury payload (tx hashes, amounts) for the tenant webhook
+// and the ops email.
+func (s *Store) handleDepositReplaced(ctx context.Context, tx pgx.Tx, e eventbus.Event) error {
+	var sessionID, tenantID uuid.UUID
+	err := tx.QueryRow(ctx,
+		`UPDATE sessions SET status = 'deposit_review', updated_at = now()
+		 WHERE deposit_reservation_id = $1 AND status IN ('pending', 'deposit_detected')
+		 RETURNING id, tenant_id`,
+		e.AggregateID,
+	).Scan(&sessionID, &tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("session: transition to deposit_review: %w", err)
+	}
+	if s.bus == nil {
+		return nil
+	}
+	var details map[string]any
+	if err := json.Unmarshal(e.Payload, &details); err != nil {
+		return fmt.Errorf("session: parse deposit_replaced payload: %w", err)
+	}
+	details["reservation_id"] = e.AggregateID.String()
+	details["tenant_id"] = tenantID.String()
+	payload, err := json.Marshal(details)
+	if err != nil {
+		return fmt.Errorf("session: marshal session.deposit_review payload: %w", err)
+	}
+	if err := s.bus.Publish(ctx, tx, eventbus.Event{
+		EventType:     "session.deposit_review",
+		AggregateType: "session",
+		AggregateID:   sessionID,
+		Payload:       payload,
+	}); err != nil {
+		return fmt.Errorf("session: publish session.deposit_review: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) handleDepositDetected(ctx context.Context, tx pgx.Tx, e eventbus.Event) error {

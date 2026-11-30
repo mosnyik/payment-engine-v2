@@ -934,6 +934,53 @@ paths:
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
+  /admin/sessions/{sessionID}/deposit-review:
+    post:
+      tags: [admin]
+      summary: Ops verdict on a Bitcoin payment replaced by fee
+      description: >
+        A session enters deposit_review when its detected (unmined) Bitcoin
+        payment was replaced by another transaction spending the same
+        inputs. accept makes the deposit follow the replacing transaction
+        (only allowed when it pays the session's deposit address) and
+        returns the session to deposit_detected; it confirms and settles on
+        what the replacement paid. reject rejects the session and releases
+        its deposit address.
+      security: [{ adminAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verdict, reason]
+              properties:
+                verdict: { type: string, enum: [accept, reject] }
+                reason: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Verdict recorded
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Session" } }
+        "400":
+          description: Invalid verdict or missing reason
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Session not found
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: Session is not awaiting a deposit review
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "422":
+          description: accept refused - the replacing transaction does not pay this deposit address
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
   /admin/settlements:
     get:
       tags: [admin]
@@ -1220,7 +1267,7 @@ components:
         corridor_id: { type: string, format: uuid }
         status:
           type: string
-          enum: [screening, compliance_hold, rejected, pending, expired, deposit_detected, deposit_confirmed, settling, settled, settlement_failed, reversed, reversal_resolved]
+          enum: [screening, compliance_hold, rejected, pending, expired, deposit_detected, deposit_review, deposit_confirmed, settling, settled, settlement_failed, reversed, reversal_resolved]
         fiat_currency: { type: string }
         fiat_amount: { type: string }
         crypto_asset: { type: string }

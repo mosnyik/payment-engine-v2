@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -13,6 +14,7 @@ import (
 	"github.com/sirfi/payment-engine-v2/internal/platform/adminauth"
 	"github.com/sirfi/payment-engine-v2/internal/session"
 	"github.com/sirfi/payment-engine-v2/internal/tenant"
+	"github.com/sirfi/payment-engine-v2/internal/treasury"
 )
 
 // adminHandlers implements the onboarding workflow's admin-facing actions:
@@ -199,6 +201,58 @@ func (h *adminHandlers) resolveSessionHold(w http.ResponseWriter, r *http.Reques
 	sess, err := h.session.ResolveComplianceHold(r.Context(), sessionID, adminID, req.Approved, req.Reason)
 	if err != nil {
 		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toSessionResponse(sess))
+}
+
+// POST /admin/sessions/{sessionID}/deposit-review
+// {"verdict": "accept"|"reject", "reason": "..."} — ops' verdict on a session
+// whose Bitcoin payment was replaced by fee (deposit_review). accept follows
+// the replacing transaction (only if it pays the session's deposit address);
+// reject rejects the session and releases the address.
+func (h *adminHandlers) resolveDepositReview(w http.ResponseWriter, r *http.Request) {
+	sessionID, err := uuid.Parse(chi.URLParam(r, "sessionID"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	adminID, ok := adminauth.AdminIDFromContext(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, errors.New("missing admin identity"))
+		return
+	}
+
+	var req struct {
+		Verdict string `json:"verdict"`
+		Reason  string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Verdict != "accept" && req.Verdict != "reject" {
+		writeErr(w, http.StatusBadRequest, errors.New(`verdict must be "accept" or "reject"`))
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("reason is required"))
+		return
+	}
+
+	sess, err := h.session.ResolveDepositReview(r.Context(), sessionID, adminID, req.Verdict == "accept", strings.TrimSpace(req.Reason))
+	switch {
+	case errors.Is(err, session.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err)
+		return
+	case errors.Is(err, session.ErrNotInDepositReview), errors.Is(err, treasury.ErrNoReplacedDeposit):
+		writeErr(w, http.StatusConflict, err)
+		return
+	case errors.Is(err, treasury.ErrReplacementNotToAddress):
+		writeErr(w, http.StatusUnprocessableEntity, err)
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toSessionResponse(sess))
