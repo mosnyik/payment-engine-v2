@@ -13,7 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -62,7 +64,23 @@ var (
 	// can errors.Is against this package alone, same convention as the two
 	// errors above.
 	ErrInvalidDestination = errors.New("session: payout destination invalid")
+	// ErrInvalidDescription: the description is longer than
+	// MaxDescriptionLength characters.
+	ErrInvalidDescription = errors.New("session: description too long")
 )
+
+// MaxDescriptionLength caps a session's free-text description (characters).
+const MaxDescriptionLength = 255
+
+// DestinationVerifier checks a payout destination before a session takes
+// any crypto — implemented by internal/settlement (bank-detail format and,
+// for NGN, a live account lookup). It returns the account name the bank
+// reported ("" when no live check ran) or an error wrapping
+// corridor.ErrDestinationInvalid when the destination definitely can't be
+// paid. It never fails a session because the bank lookup itself is down.
+type DestinationVerifier interface {
+	VerifyPayoutDestination(ctx context.Context, fiatCurrency string, requiredFields []string, destination json.RawMessage) (accountName string, err error)
+}
 
 // EntitlementChecker is the one tenant-module capability session needs —
 // a narrow interface, not internal/tenant.Store directly, so the module
@@ -91,6 +109,12 @@ type Session struct {
 	// "Payout destination") — never a tenant-level field, since one tenant
 	// can hold entitlements across multiple corridors/currencies at once.
 	PayoutDestination json.RawMessage
+	// Description is the tenant's free-text note (may be empty); it also
+	// goes into the payout bank narration.
+	Description string
+	// PayoutAccountName is the account name the bank returned for the
+	// payout destination at creation, "" when no live check ran.
+	PayoutAccountName string
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 }
@@ -102,6 +126,9 @@ type Store struct {
 	rateStore       *rate.Store
 	treasuryStore   *treasury.Store
 	entitlement     EntitlementChecker
+	// destinationVerifier is optional (SetDestinationVerifier); without it
+	// only the corridor's required-field check runs.
+	destinationVerifier DestinationVerifier
 
 	// bus publishes session.created/deposit_detected/deposit_confirmed and
 	// drives the deposit-side transitions in events.go. Nil-safe — a Store
@@ -123,9 +150,16 @@ func New(pool *db.Pool, corridorStore *corridor.Store, complianceStore *complian
 	}
 }
 
+// SetDestinationVerifier wires the payout-destination check CreateSession
+// runs before reserving an address (settlement.Store in production).
+func (s *Store) SetDestinationVerifier(v DestinationVerifier) {
+	s.destinationVerifier = v
+}
+
 const sessionColumns = `id, tenant_id, corridor_id, status, fiat_currency, fiat_amount,
 	crypto_asset, crypto_network, compliance_case_id, rate_lock_id,
-	deposit_reservation_id, sla_breached_at, payout_destination, created_at, updated_at, deposit_instructions`
+	deposit_reservation_id, sla_breached_at, payout_destination, created_at, updated_at, deposit_instructions,
+	description, payout_account_name`
 
 func scanSession(row pgx.Row) (*Session, error) {
 	var sess Session
@@ -134,6 +168,7 @@ func scanSession(row pgx.Row) (*Session, error) {
 		&sess.ID, &sess.TenantID, &sess.CorridorID, &status, &sess.FiatCurrency, &sess.FiatAmount,
 		&sess.CryptoAsset, &sess.CryptoNetwork, &sess.ComplianceCaseID, &sess.RateLockID,
 		&sess.DepositReservationID, &sess.SLABreachedAt, &sess.PayoutDestination, &sess.CreatedAt, &sess.UpdatedAt, &sess.DepositInstructions,
+		&sess.Description, &sess.PayoutAccountName,
 	)
 	if err != nil {
 		return nil, err
@@ -145,8 +180,14 @@ func scanSession(row pgx.Row) (*Session, error) {
 // CreateSession is the orchestration entry point: corridor lookup ->
 // entitlement check -> compliance.ScreenSession() -> (approved:
 // rate.LockRate() + treasury.GetDepositInstructions()) -> pending, or hold/
-// rejected per the compliance decision.
-func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAsset, cryptoNetwork, fiatCurrency string, fiatAmount decimal.Decimal, payoutDestination json.RawMessage) (*Session, error) {
+// rejected per the compliance decision. description is optional free text
+// (trimmed, at most MaxDescriptionLength characters).
+func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAsset, cryptoNetwork, fiatCurrency string, fiatAmount decimal.Decimal, payoutDestination json.RawMessage, description string) (*Session, error) {
+	description = strings.TrimSpace(description)
+	if utf8.RuneCountInString(description) > MaxDescriptionLength {
+		return nil, fmt.Errorf("%w: %d characters, max %d", ErrInvalidDescription, utf8.RuneCountInString(description), MaxDescriptionLength)
+	}
+
 	corr, err := s.corridorStore.GetCorridor(ctx, cryptoAsset, cryptoNetwork, fiatCurrency)
 	if errors.Is(err, corridor.ErrNotFound) {
 		return nil, ErrCorridorNotSupported
@@ -174,11 +215,26 @@ func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAss
 		return nil, ErrNotEntitled
 	}
 
+	// Bank details are checked (format, and for NGN a live account lookup)
+	// before any address is reserved — a payout that can't land must fail
+	// here, not after the crypto has been collected. After the entitlement
+	// check so an unentitled caller can't use this to probe accounts.
+	accountName := ""
+	if s.destinationVerifier != nil {
+		accountName, err = s.destinationVerifier.VerifyPayoutDestination(ctx, corr.FiatCurrency, corr.RequiredDestinationFields, payoutDestination)
+		if errors.Is(err, corridor.ErrDestinationInvalid) {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidDestination, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("session: verify payout destination: %w", err)
+		}
+	}
+
 	row := s.pool.QueryRow(ctx,
-		`INSERT INTO sessions (tenant_id, corridor_id, status, fiat_currency, fiat_amount, crypto_asset, crypto_network, payout_destination)
-		 VALUES ($1, $2, 'screening', $3, $4, $5, $6, $7)
+		`INSERT INTO sessions (tenant_id, corridor_id, status, fiat_currency, fiat_amount, crypto_asset, crypto_network, payout_destination, description, payout_account_name)
+		 VALUES ($1, $2, 'screening', $3, $4, $5, $6, $7, $8, $9)
 		 RETURNING `+sessionColumns,
-		tenantID, corr.ID, fiatCurrency, fiatAmount, cryptoAsset, cryptoNetwork, payoutDestination,
+		tenantID, corr.ID, fiatCurrency, fiatAmount, cryptoAsset, cryptoNetwork, payoutDestination, description, accountName,
 	)
 	sess, err := scanSession(row)
 	if err != nil {
@@ -303,10 +359,14 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 
 	if s.bus != nil {
-		payload, err := json.Marshal(map[string]string{
+		created := map[string]string{
 			"tenant_id":   tenantID.String(),
 			"corridor_id": corr.ID.String(),
-		})
+		}
+		if sess.Description != "" {
+			created["description"] = sess.Description
+		}
+		payload, err := json.Marshal(created)
 		if err != nil {
 			return nil, fmt.Errorf("session: marshal session.created payload: %w", err)
 		}

@@ -34,6 +34,8 @@ type sessionResponse struct {
 	CryptoAsset          string                        `json:"crypto_asset"`
 	CryptoNetwork        string                        `json:"crypto_network"`
 	DepositReservationID *uuid.UUID                    `json:"deposit_reservation_id,omitempty"`
+	Description          string                        `json:"description,omitempty"`
+	PayoutAccountName    string                        `json:"payout_account_name,omitempty"`
 	CreatedAt            string                        `json:"created_at"`
 }
 
@@ -47,6 +49,8 @@ func toSessionResponse(s *session.Session) sessionResponse {
 		CryptoAsset:          s.CryptoAsset,
 		CryptoNetwork:        s.CryptoNetwork,
 		DepositReservationID: s.DepositReservationID,
+		Description:          s.Description,
+		PayoutAccountName:    s.PayoutAccountName,
 		CreatedAt:            s.CreatedAt.Format(http.TimeFormat),
 	}
 }
@@ -67,6 +71,7 @@ func (h *sessionHandlers) createSession(w http.ResponseWriter, r *http.Request) 
 		FiatCurrency      string          `json:"fiat_currency"`
 		FiatAmount        string          `json:"fiat_amount"`
 		PayoutDestination json.RawMessage `json:"payout_destination"`
+		Description       string          `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -79,9 +84,10 @@ func (h *sessionHandlers) createSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sess, err := h.session.CreateSession(r.Context(), tenantID, req.CryptoAsset, req.CryptoNetwork, req.FiatCurrency, fiatAmount, req.PayoutDestination)
+	sess, err := h.session.CreateSession(r.Context(), tenantID, req.CryptoAsset, req.CryptoNetwork, req.FiatCurrency, fiatAmount, req.PayoutDestination, req.Description)
 	switch {
-	case errors.Is(err, session.ErrCorridorNotSupported), errors.Is(err, session.ErrNotEntitled), errors.Is(err, session.ErrInvalidDestination):
+	case errors.Is(err, session.ErrCorridorNotSupported), errors.Is(err, session.ErrNotEntitled), errors.Is(err, session.ErrInvalidDestination),
+		errors.Is(err, session.ErrInvalidDescription):
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	case err != nil:

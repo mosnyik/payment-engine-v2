@@ -52,6 +52,9 @@ type PayoutRequest struct {
 	// the session's own payout_destination (dispatch.go resolveDestination).
 	// See bankDestination for the NGN bank-transfer fields.
 	Destination json.RawMessage
+	// Description is the session's free-text note, added to the bank
+	// narration where the provider supports one.
+	Description string
 }
 
 // PayoutResult is a SettlementProvider's synchronous dispatch response.

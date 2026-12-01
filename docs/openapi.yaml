@@ -115,14 +115,29 @@ paths:
                 fiat_amount: { type: string, example: "100.00" }
                 payout_destination:
                   type: object
-                  description: Opaque, provider-shaped payout destination.
+                  description: >
+                    Opaque, provider-shaped payout destination. For NGN bank
+                    corridors (account_number + bank_code required) the
+                    account_number must be 10 digits and bank_code numeric,
+                    and the account is looked up with the bank before the
+                    session is created: an account the bank says doesn't
+                    exist is rejected (400). If the lookup service is
+                    unavailable the session is still created.
+                description:
+                  type: string
+                  maxLength: 255
+                  description: >
+                    Optional free-text note (trimmed). Returned on the
+                    session and the session.created webhook, and added to
+                    the payout bank narration (narration capped at 100
+                    characters).
       responses:
         "201":
           description: Session created
           content:
             application/json: { schema: { $ref: "#/components/schemas/Session" } }
         "400":
-          description: Corridor not supported, tenant not entitled, or invalid destination
+          description: Corridor not supported, tenant not entitled, invalid or unverifiable payout destination, or description too long
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
         "401":
@@ -1327,6 +1342,10 @@ components:
         crypto_asset: { type: string }
         crypto_network: { type: string }
         deposit_reservation_id: { type: string, format: uuid, nullable: true }
+        description: { type: string, description: The tenant's note from creation; omitted when empty. }
+        payout_account_name:
+          type: string
+          description: Account name the bank returned when the payout destination was checked at creation; omitted when no live check ran.
         deposit_instructions:
           type: object
           description: Persisted collection instructions, present after a session enters pending.

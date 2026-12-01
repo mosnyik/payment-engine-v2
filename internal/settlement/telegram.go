@@ -214,10 +214,14 @@ func esc(s string) string { return html.EscapeString(s) }
 // pastes cleanly into a banking app.
 func payoutAmount(st *Settlement) string { return st.TenantPayableAmount.StringFixed(2) }
 
-func manualPayoutMessage(st *Settlement, dest bankDestination, reason string) (string, *telegramKeyboard) {
+func manualPayoutMessage(st *Settlement, dest bankDestination, reason, description string) (string, *telegramKeyboard) {
 	bank := dest.BankName
 	if bank == "" {
 		bank = dest.BankCode
+	}
+	purpose := ""
+	if description != "" {
+		purpose = "\n<b>Description:</b> " + esc(description)
 	}
 	text := fmt.Sprintf(`<b>Manual Settlement Required</b>
 
@@ -225,13 +229,13 @@ func manualPayoutMessage(st *Settlement, dest bankDestination, reason string) (s
 <b>Amount (%s):</b> <code>%s</code>
 <b>Account:</b> <code>%s</code>
 <b>Bank:</b> <code>%s</code>
-<b>Name:</b> %s
+<b>Name:</b> %s%s
 
 <b>Error:</b> %s
 
 Use the Copy buttons below, then mark the settlement completed after manual payment.`,
 		esc(st.SessionID.String()), esc(st.FiatCurrency), esc(payoutAmount(st)),
-		esc(dest.AccountNumber), esc(bank), esc(dest.AccountName), esc(reason))
+		esc(dest.AccountNumber), esc(bank), esc(dest.AccountName), purpose, esc(reason))
 
 	keyboard := &telegramKeyboard{InlineKeyboard: [][]telegramButton{
 		{copyButton("Copy amount", payoutAmount(st)), copyButton("Copy account", dest.AccountNumber)},

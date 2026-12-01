@@ -83,7 +83,7 @@ func TestDepositReviewEndpoint(t *testing.T) {
 
 	// A pending session (no screening vendor -> hold -> approved), then its
 	// deposit replaced by a transaction that pays some other address.
-	sess, err := stores.session.CreateSession(ctx, tenantID, "USDT", string(wallet.Ethereum), fiatCurrency, decimal.NewFromInt(100), nil)
+	sess, err := stores.session.CreateSession(ctx, tenantID, "USDT", string(wallet.Ethereum), fiatCurrency, decimal.NewFromInt(100), nil, "")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}

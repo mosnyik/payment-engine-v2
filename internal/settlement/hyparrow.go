@@ -51,7 +51,25 @@ const (
 	hyparrowTimestampHeader         = "X-Hyparrow-Timestamp"
 	hyparrowSupportedFiatCurrency   = "NGN"
 	hyparrowNarrationSessionIDChars = 8
+	// hyparrowMaxNarration: bank transfer narrations are commonly capped at
+	// 100 characters (NIP) — same limit v1 used.
+	hyparrowMaxNarration = 100
 )
+
+// hyparrowNarration is "2Settle payout <ref>" plus the session description
+// (whitespace collapsed), cut to the bank's narration limit.
+func hyparrowNarration(sessionID uuid.UUID, description string) string {
+	base := "2Settle payout " + sessionID.String()[:hyparrowNarrationSessionIDChars]
+	note := strings.Join(strings.Fields(description), " ")
+	if note == "" {
+		return base
+	}
+	runes := []rune(base + " " + note)
+	if len(runes) > hyparrowMaxNarration {
+		runes = runes[:hyparrowMaxNarration]
+	}
+	return strings.TrimSpace(string(runes))
+}
 
 // bankDestination is the NGN bank-transfer shape of a payout destination —
 // what an NGN corridor's required_destination_fields should list
@@ -158,7 +176,7 @@ func (p *hyparrowProvider) Dispatch(ctx context.Context, req PayoutRequest) (Pay
 		SenderEmail:       p.cfg.SenderEmail,
 		SenderLastname:    p.cfg.SenderLastname,
 		SenderOthernames:  p.cfg.SenderOthernames,
-		Narration:         "2Settle payout " + req.SessionID.String()[:hyparrowNarrationSessionIDChars],
+		Narration:         hyparrowNarration(req.SessionID, req.Description),
 		ClientReference:   ref,
 	})
 
@@ -262,17 +280,32 @@ func (p *hyparrowProvider) send(ctx context.Context, req hyparrowSendRequest) hy
 }
 
 func (p *hyparrowProvider) resolveAccount(ctx context.Context, accountNumber, bankCode string) (string, error) {
+	name, _, err := p.inquireAccount(ctx, accountNumber, bankCode)
+	return name, err
+}
+
+// inquireAccount looks an account up. definite is true when Hyparrow
+// answered that the account or bank doesn't exist (a 4xx about the
+// request, or a 2xx without a name) — as opposed to Hyparrow being
+// unreachable, rate-limiting, erroring, or rejecting our own credentials,
+// which say nothing about the account.
+func (p *hyparrowProvider) inquireAccount(ctx context.Context, accountNumber, bankCode string) (name string, definite bool, err error) {
 	status, body, err := p.do(ctx, http.MethodPost, "/money-transfer/account-inquiry", map[string]string{
 		"accountNumber": accountNumber,
 		"bankCode":      bankCode,
 	})
 	if err != nil {
-		return "", fmt.Errorf("hyparrow account inquiry: %w", err)
+		return "", false, fmt.Errorf("hyparrow account inquiry: %w", err)
 	}
 	if status >= 200 && status < 300 && (body.Success == nil || *body.Success) && body.Data.AccountName != "" {
-		return body.Data.AccountName, nil
+		return body.Data.AccountName, false, nil
 	}
-	return "", fmt.Errorf("hyparrow account inquiry failed: %s", body.errorText(status))
+	switch {
+	case status >= 200 && status < 300,
+		status == http.StatusBadRequest, status == http.StatusNotFound, status == http.StatusUnprocessableEntity:
+		definite = true
+	}
+	return "", definite, fmt.Errorf("hyparrow account inquiry failed: %s", body.errorText(status))
 }
 
 // getStatus looks a transfer up by clientReference. found is false on 404.

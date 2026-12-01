@@ -267,7 +267,7 @@ func (e *testEnv) createDepositConfirmedSessionTo(t *testing.T, fiatAmount, cryp
 	t.Helper()
 	ctx := context.Background()
 
-	sess, err := e.session.CreateSession(ctx, e.tenantID, "USDT", string(wallet.Ethereum), e.fiat, fiatAmount, destination)
+	sess, err := e.session.CreateSession(ctx, e.tenantID, "USDT", string(wallet.Ethereum), e.fiat, fiatAmount, destination, "")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}

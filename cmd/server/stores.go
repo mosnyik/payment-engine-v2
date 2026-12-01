@@ -157,6 +157,9 @@ func buildStores(ctx context.Context, cfg *config.Config, pool *db.Pool) (*appSt
 	})
 	settlementStore.SetEventBus(bus)
 	settlementStore.RegisterEventHandlers()
+	// Payout bank details are checked when a session is created, before
+	// any crypto is collected (settlement/destination.go).
+	sessionStore.SetDestinationVerifier(settlementStore)
 
 	notificationStore := notification.New(pool, tenantStore, notification.Config{
 		OpsAlertEmail: cfg.Notification.OpsAlertEmail,

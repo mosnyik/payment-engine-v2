@@ -28,7 +28,16 @@ func (s *Store) AlertDepositReplaced(ctx context.Context, a treasury.ReplacedDep
 	if err != nil {
 		return fmt.Errorf("settlement: find session for reservation %s: %w", a.ReservationID, err)
 	}
-	return s.telegram.sendMessage(ctx, depositReplacedMessage(sessionID, a), nil)
+	return s.telegram.sendMessage(ctx, depositReplacedMessage(sessionID, a), depositReplacedKeyboard(sessionID, a))
+}
+
+// depositReplacedKeyboard puts the values ops paste into an explorer or the
+// review endpoint on Copy buttons, which copy the exact text on every client.
+func depositReplacedKeyboard(sessionID uuid.UUID, a treasury.ReplacedDepositAlert) *telegramKeyboard {
+	return &telegramKeyboard{InlineKeyboard: [][]telegramButton{
+		{copyButton("Copy original tx", a.OriginalTx), copyButton("Copy replacing tx", a.ReplacementTx)},
+		{copyButton("Copy session ID", sessionID.String())},
+	}}
 }
 
 func depositReplacedMessage(sessionID uuid.UUID, a treasury.ReplacedDepositAlert) string {

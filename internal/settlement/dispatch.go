@@ -326,6 +326,13 @@ func (s *Store) dispatchAttempt(ctx context.Context, st *Settlement) error {
 	}
 	st.AttemptCount = attemptNumber
 
+	description := ""
+	if sess, err := s.sessionStore.GetSession(ctx, st.SessionID); err == nil {
+		description = sess.Description
+	} else {
+		log.Printf("settlement: %s load session description: %v", st.ID, err)
+	}
+
 	result, err := provider.Dispatch(ctx, PayoutRequest{
 		SessionID:             st.SessionID,
 		AttemptNumber:         attemptNumber,
@@ -333,6 +340,7 @@ func (s *Store) dispatchAttempt(ctx context.Context, st *Settlement) error {
 		FiatCurrency:          st.FiatCurrency,
 		Amount:                st.TenantPayableAmount,
 		Destination:           destination,
+		Description:           description,
 	})
 	if err != nil {
 		return fmt.Errorf("settlement: dispatch to %q: %w", provider.Name(), err)

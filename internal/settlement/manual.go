@@ -87,7 +87,11 @@ func (s *Store) handToManualPayout(ctx context.Context, st *Settlement, reason s
 		return false, nil
 	}
 
-	text, keyboard := manualPayoutMessage(st, dest, reason)
+	description := ""
+	if sess, err := s.sessionStore.GetSession(ctx, st.SessionID); err == nil {
+		description = sess.Description
+	}
+	text, keyboard := manualPayoutMessage(st, dest, reason, description)
 	posted, err := s.telegram.broadcast(ctx, text, keyboard)
 	if err != nil {
 		log.Printf("settlement: %s manual payout alert: %v", st.ID, err)
