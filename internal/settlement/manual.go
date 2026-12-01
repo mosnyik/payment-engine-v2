@@ -88,9 +88,22 @@ func (s *Store) handToManualPayout(ctx context.Context, st *Settlement, reason s
 	}
 
 	text, keyboard := manualPayoutMessage(st, dest, reason)
-	if err := s.telegram.sendMessage(ctx, text, keyboard); err != nil {
+	posted, err := s.telegram.broadcast(ctx, text, keyboard)
+	if err != nil {
 		log.Printf("settlement: %s manual payout alert: %v", st.ID, err)
 		return false, nil
+	}
+	// Remember where the alert landed so the first "Settlement completed"
+	// press can clear the button in every chat. Best-effort: a stale button
+	// is harmless (ManualSettle refuses it).
+	for _, m := range posted {
+		if _, err := s.pool.Exec(ctx,
+			`INSERT INTO settlement_telegram_messages (settlement_id, chat_id, message_id) VALUES ($1, $2, $3)
+			 ON CONFLICT DO NOTHING`,
+			st.ID, m.ChatID, m.MessageID,
+		); err != nil {
+			log.Printf("settlement: %s record telegram message: %v", st.ID, err)
+		}
 	}
 
 	transitioned, err := s.transitionSettlementAndPublish(ctx, st, StatusSettling, StatusAwaitingManualPayout, "settlement.awaiting_manual_payout", func(tx pgx.Tx) error {
@@ -198,7 +211,11 @@ type telegramUpdate struct {
 }
 
 // HandleTelegramUpdate processes one Telegram webhook delivery. Only button
-// presses from the configured ops chat are acted on; everything else is
+// presses from a configured ops chat are acted on. With several chats each
+// holds its own copy of the alert; the first press anywhere settles it
+// (ManualSettle's compare-and-set — concurrent presses can't both win, and
+// nothing is overwritten), clears the button in every chat, and every later
+// press is refused with who already completed it; everything else is
 // acknowledged and ignored. Button outcomes (including refusals) are
 // reported back to the presser via answerCallbackQuery rather than as an
 // error, so Telegram doesn't redeliver them.
@@ -225,7 +242,7 @@ func (s *Store) HandleTelegramUpdate(ctx context.Context, secretToken string, bo
 		}
 	}
 
-	if cq.Message == nil || strconv.FormatInt(cq.Message.Chat.ID, 10) != s.telegram.cfg.ChatID {
+	if cq.Message == nil || !s.telegram.isAllowedChat(cq.Message.Chat.ID) {
 		answer("This settlement action is not allowed here.", true)
 		return nil
 	}
@@ -252,7 +269,24 @@ func (s *Store) HandleTelegramUpdate(ctx context.Context, secretToken string, bo
 		answer("Settlement not found.", true)
 		return nil
 	case errors.Is(err, ErrNotAwaitingManualPayout):
-		answer(fmt.Sprintf("Not marked: this settlement is %s, not awaiting manual payout.", st.Status), true)
+		if st != nil && st.Status == StatusSettled {
+			// Someone else got there first — say who, and take the stale
+			// button off this copy of the alert.
+			if prev := s.manualSettledBy(ctx, settlementID); prev != "" {
+				answer("Already marked completed by "+prev+". No action taken.", true)
+			} else {
+				answer("Already completed. No action taken.", true)
+			}
+			if err := s.telegram.clearButtons(ctx, cq.Message.Chat.ID, int64(cq.Message.MessageID)); err != nil {
+				log.Printf("settlement: telegram clear buttons: %v", err)
+			}
+			return nil
+		}
+		status := "unknown"
+		if st != nil {
+			status = string(st.Status)
+		}
+		answer(fmt.Sprintf("Not marked: this settlement is %s, not awaiting manual payout.", status), true)
 		return nil
 	case err != nil:
 		answer("Could not mark the settlement completed — try again.", true)
@@ -260,11 +294,48 @@ func (s *Store) HandleTelegramUpdate(ctx context.Context, secretToken string, bo
 	}
 
 	answer("Settlement marked as completed.", false)
-	if err := s.telegram.clearButtons(ctx, cq.Message.Chat.ID, cq.Message.MessageID); err != nil {
-		log.Printf("settlement: telegram clear buttons: %v", err)
-	}
+	s.clearSettleButtons(ctx, settlementID, postedMessage{ChatID: cq.Message.Chat.ID, MessageID: int64(cq.Message.MessageID)})
 	if err := s.telegram.sendMessage(ctx, manualSettledMessage(st, by), nil); err != nil {
 		log.Printf("settlement: telegram manual settled notice: %v", err)
 	}
 	return nil
+}
+
+// clearSettleButtons removes the "Settlement completed" button from every
+// recorded copy of a settlement's alert, plus the pressed one.
+func (s *Store) clearSettleButtons(ctx context.Context, settlementID uuid.UUID, pressed postedMessage) {
+	targets := []postedMessage{pressed}
+	rows, err := s.pool.Query(ctx,
+		`SELECT chat_id, message_id FROM settlement_telegram_messages WHERE settlement_id = $1`, settlementID)
+	if err != nil {
+		log.Printf("settlement: %s list telegram messages: %v", settlementID, err)
+	} else {
+		for rows.Next() {
+			var m postedMessage
+			if err := rows.Scan(&m.ChatID, &m.MessageID); err == nil && m != pressed {
+				targets = append(targets, m)
+			}
+		}
+		rows.Close()
+	}
+	for _, m := range targets {
+		if err := s.telegram.clearButtons(ctx, m.ChatID, m.MessageID); err != nil {
+			log.Printf("settlement: telegram clear buttons in chat %d: %v", m.ChatID, err)
+		}
+	}
+}
+
+// manualSettledBy returns who marked a settlement paid by hand (the manual
+// attempt's audit payload), or "" if unknown.
+func (s *Store) manualSettledBy(ctx context.Context, settlementID uuid.UUID) string {
+	var by string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE(provider_payload->>'settled_by', '') FROM settlement_attempts
+		 WHERE settlement_id = $1 AND provider_name = $2 AND status = 'succeeded'
+		 ORDER BY attempt_number DESC LIMIT 1`,
+		settlementID, ManualProviderName,
+	).Scan(&by); err != nil {
+		return ""
+	}
+	return by
 }

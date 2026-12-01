@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +30,9 @@ type fakeTelegram struct {
 	mu    sync.Mutex
 	calls []telegramCall
 	fail  bool
+	// failChats makes sendMessage error for just those chat ids.
+	failChats map[string]bool
+	nextMsgID int64
 }
 
 type telegramCall struct {
@@ -39,12 +44,19 @@ func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
 	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	chatID := fmt.Sprint(body["chat_id"])
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{Method: method, Body: body})
-	fail := f.fail
+	fail := f.fail || f.failChats[chatID]
+	f.nextMsgID++
+	msgID := f.nextMsgID
 	f.mu.Unlock()
 	if fail && method == "sendMessage" {
 		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if method == "sendMessage" {
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":%s}}}`, msgID, chatID)
 		return
 	}
 	_, _ = w.Write([]byte(`{"ok":true}`))
@@ -64,11 +76,20 @@ func (f *fakeTelegram) byMethod(method string) []telegramCall {
 
 func (e *testEnv) withTelegram(t *testing.T) *fakeTelegram {
 	t.Helper()
-	f := &fakeTelegram{}
+	return e.withTelegramChats(t, testTelegramChatID)
+}
+
+// withTelegramChats configures the fallback with chatIDs (a
+// TELEGRAM_CHAT_ID value, comma-separated).
+func (e *testEnv) withTelegramChats(t *testing.T, chatIDs string) *fakeTelegram {
+	t.Helper()
+	// Real message ids are unique per chat; start each fake at a random
+	// base so rows left in the shared test database never collide.
+	f := &fakeTelegram{failChats: map[string]bool{}, nextMsgID: mathrand.Int63n(1 << 40)}
 	srv := httptest.NewServer(http.HandlerFunc(f.handler))
 	t.Cleanup(srv.Close)
 	e.settlement.telegram = newTelegramNotifier(TelegramConfig{
-		Enabled: true, BotToken: "bot-token", ChatID: testTelegramChatID, WebhookSecret: testTelegramSecret, APIURL: srv.URL,
+		Enabled: true, BotToken: "bot-token", ChatID: chatIDs, WebhookSecret: testTelegramSecret, APIURL: srv.URL,
 	})
 	return f
 }
@@ -136,7 +157,7 @@ func TestManualPayout_TerminalFailureGoesToTelegramThenButtonSettles(t *testing.
 	env.waitForSettlementStatus(t, st.ID, StatusSettled)
 	env.waitForSessionStatus(t, sess.ID, session.StatusSettled)
 
-	if len(tg.byMethod("editMessageReplyMarkup")) != 1 {
+	if len(tg.byMethod("editMessageReplyMarkup")) == 0 {
 		t.Fatal("expected the alert's buttons to be cleared after settling")
 	}
 

@@ -258,6 +258,8 @@ type HyparrowConfig struct {
 
 // TelegramConfig configures the ops Telegram group settlement falls back to
 // for manual payout (internal/settlement/manual.go). Env names match v1's.
+// ChatID (TELEGRAM_CHAT_ID) is one or more ops chat IDs, comma-separated;
+// every alert goes to each.
 type TelegramConfig struct {
 	Enabled       bool
 	BotToken      string
