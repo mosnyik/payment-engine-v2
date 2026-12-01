@@ -13,13 +13,10 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
 	"github.com/sirfi/payment-engine-v2/internal/treasury/wallet"
 )
-
-var ErrNoSweepDestination = errors.New("treasury: no sweep destination configured for this chain/asset")
 
 // isStableAsset classifies USDT variants as "stable" for sweep-batching
 // purposes — a v2-only refinement (see ARCHITECTURE.md §3), confirmed
@@ -121,16 +118,13 @@ func (s *Sweeper) ExecuteSweep(ctx context.Context, reservationID uuid.UUID) err
 		return nil
 	}
 
-	destination, err := s.store.getSweepDestination(ctx, r.CryptoNetwork, r.CryptoAsset)
+	// A tenant-supplied parent's addresses sweep to its main address; the
+	// rest to the platform's (see hd_parent.go).
+	destination, err := s.store.sweepDestination(ctx, chain, r.Address)
 	if err != nil {
 		return err
 	}
-
-	_, index, err := s.store.findDerivationIndex(ctx, chain, r.Address)
-	if err != nil {
-		return err
-	}
-	priv, err := s.store.seed.DerivePrivateKey(chain, index)
+	priv, err := s.store.privateKeyForAddress(ctx, chain, r.Address)
 	if err != nil {
 		return fmt.Errorf("treasury: sweep: derive key: %w", err)
 	}
@@ -406,39 +400,6 @@ func (s *Store) markDepositsSwept(ctx context.Context, depositIDs []uuid.UUID, s
 	return nil
 }
 
-func (s *Store) getSweepDestination(ctx context.Context, chain, cryptoAsset string) (string, error) {
-	var addr string
-	err := s.pool.QueryRow(ctx,
-		`SELECT destination_address FROM sweep_destinations WHERE chain = $1 AND crypto_asset = $2`,
-		chain, cryptoAsset,
-	).Scan(&addr)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNoSweepDestination
-	}
-	if err != nil {
-		return "", fmt.Errorf("treasury: get sweep destination: %w", err)
-	}
-	return addr, nil
-}
-
-// SetSweepDestination upserts the ops-configured destination address for
-// chain/cryptoAsset — the config-driven mechanism for pointing sweeps
-// somewhere real, same pattern corridor.UpsertProviderBinding follows.
-func (s *Store) SetSweepDestination(ctx context.Context, chain, cryptoAsset, destinationAddress string) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO sweep_destinations (chain, crypto_asset, destination_address)
-		 VALUES ($1, $2, $3)
-		 ON CONFLICT (chain, crypto_asset) DO UPDATE SET
-		   destination_address = EXCLUDED.destination_address,
-		   updated_at = now()`,
-		chain, cryptoAsset, destinationAddress,
-	)
-	if err != nil {
-		return fmt.Errorf("treasury: set sweep destination: %w", err)
-	}
-	return nil
-}
-
 func (s *Store) persistSweep(ctx context.Context, reservationID uuid.UUID, cryptoAsset string, amount decimal.Decimal, destination string) (uuid.UUID, error) {
 	var id uuid.UUID
 	err := s.pool.QueryRow(ctx,
@@ -462,21 +423,6 @@ func (s *Store) updateSweepStatus(ctx context.Context, sweepID uuid.UUID, status
 		return fmt.Errorf("treasury: update sweep status: %w", err)
 	}
 	return nil
-}
-
-func (s *Store) findDerivationIndex(ctx context.Context, chain wallet.Chain, address string) (wallet.Chain, uint32, error) {
-	var index uint32
-	err := s.pool.QueryRow(ctx,
-		`SELECT derivation_index FROM derived_addresses WHERE chain = $1 AND address = $2`,
-		string(chain), address,
-	).Scan(&index)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return chain, 0, fmt.Errorf("treasury: no derived_addresses row for %s %s", chain, address)
-	}
-	if err != nil {
-		return chain, 0, fmt.Errorf("treasury: find derivation index: %w", err)
-	}
-	return chain, index, nil
 }
 
 // listStableSweepCandidates returns self-custody reservations whose

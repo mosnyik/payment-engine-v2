@@ -15,8 +15,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"strings"
 )
 
 type AESGCM struct {
@@ -61,6 +63,46 @@ func (a *AESGCM) Decrypt(encoded string) (string, error) {
 	}
 	nonce, ciphertext := data[:nonceSize], data[nonceSize:]
 	plaintext, err := a.gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return "", fmt.Errorf("crypto: decrypt: %w", err)
+	}
+	return string(plaintext), nil
+}
+
+// EncryptV1 encrypts plaintext in v1's format — base64(iv):base64(tag):
+// base64(ciphertext), the format of v1's HD_SEED_PHRASE_ENCRYPTED — so the
+// same .env values work in both.
+func (a *AESGCM) EncryptV1(plaintext string) (string, error) {
+	nonce := make([]byte, a.gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("crypto: generate nonce: %w", err)
+	}
+	sealed := a.gcm.Seal(nil, nonce, []byte(plaintext), nil)
+	tagStart := len(sealed) - a.gcm.Overhead()
+	return base64.StdEncoding.EncodeToString(nonce) + ":" +
+		base64.StdEncoding.EncodeToString(sealed[tagStart:]) + ":" +
+		base64.StdEncoding.EncodeToString(sealed[:tagStart]), nil
+}
+
+// DecryptV1 reverses EncryptV1 (and v1's encryptAES256).
+func (a *AESGCM) DecryptV1(encoded string) (string, error) {
+	parts := strings.Split(strings.TrimSpace(encoded), ":")
+	if len(parts) != 3 {
+		return "", fmt.Errorf("crypto: expected iv:authTag:ciphertext")
+	}
+	var raw [3][]byte
+	for i, part := range parts {
+		b, err := base64.StdEncoding.DecodeString(part)
+		if err != nil {
+			return "", fmt.Errorf("crypto: decode base64: %w", err)
+		}
+		raw[i] = b
+	}
+	nonce, tag, ciphertext := raw[0], raw[1], raw[2]
+	if len(nonce) != a.gcm.NonceSize() || len(tag) != a.gcm.Overhead() {
+		return "", fmt.Errorf("crypto: bad iv or auth tag length")
+	}
+	plaintext, err := a.gcm.Open(nil, nonce, append(ciphertext, tag...), nil)
 	if err != nil {
 		return "", fmt.Errorf("crypto: decrypt: %w", err)
 	}

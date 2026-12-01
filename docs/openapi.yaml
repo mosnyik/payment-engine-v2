@@ -1101,6 +1101,79 @@ paths:
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
+  /admin/hd-wallet:
+    get:
+      tags: [admin]
+      summary: The platform HD wallet's main and gas addresses
+      description: >
+        Main addresses (platform seed, account 0, index 0) are where sweeps of
+        our own HD deposit addresses go. Gas addresses (account 1) fund gas
+        for token sweeps. 503 when HD_SEED_PHRASE_ENCRYPTED is not set.
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Addresses by chain
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  main_addresses: { type: object, additionalProperties: { type: string } }
+                  gas_addresses: { type: object, additionalProperties: { type: string } }
+        "503": { description: HD wallet not configured }
+  /admin/tenants/{tenantID}/hd-parent:
+    parameters:
+      - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [admin]
+      summary: Which parent a tenant's HD deposit addresses come from
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Parent
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "404": { description: Tenant not found }
+        "503": { description: HD wallet not configured }
+    put:
+      tags: [admin]
+      summary: Set a tenant's own parent mnemonic
+      description: >
+        The tenant's BIP39 mnemonic becomes the parent of their new deposit
+        addresses (m/purpose'/coin'/0'/0/i, i >= 1), and those addresses are
+        swept to its main address (index 0). Stored encrypted with
+        HD_SEED_ENCRYPTION_KEY and never returned. A replaced parent is kept,
+        so addresses derived from it still sweep to it; setting it again
+        reactivates it.
+      security: [{ adminAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mnemonic]
+              properties:
+                mnemonic: { type: string, description: 12-24 word BIP39 mnemonic }
+      responses:
+        "200":
+          description: New parent
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "400": { description: Not a valid BIP39 mnemonic }
+        "404": { description: Tenant not found }
+        "409": { description: The mnemonic is another tenant's parent, or the platform seed }
+        "503": { description: HD wallet not configured }
+    delete:
+      tags: [admin]
+      summary: Put a tenant back on its branch of the platform seed
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Parent now in use
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "503": { description: HD wallet not configured }
   /admin/tenants/{tenantID}/merchant-collection:
     get:
       tags: [admin]
@@ -1511,6 +1584,15 @@ components:
             expires_at: { type: string, format: date-time }
         created_at: { type: string }
 
+    HDParent:
+      type: object
+      properties:
+        source: { type: string, enum: [platform, tenant_supplied] }
+        set_at: { type: string, format: date-time, description: Only for tenant_supplied }
+        sweep_addresses:
+          type: object
+          description: Where sweeps of this tenant's HD addresses go, by chain.
+          additionalProperties: { type: string }
     MerchantCollection:
       type: object
       properties:

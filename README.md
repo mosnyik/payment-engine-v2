@@ -14,7 +14,7 @@ Go, PostgreSQL (`pgx`, `golang-migrate`, no ORM), `chi` for HTTP routing, gorout
 cmd/
   server/       the main HTTP app — every module wired together (see cmd/server/router.go)
   ratefetcher/  standalone service: fetches USD/<fiat> from CoinMarketCap every 20 min, writes to Postgres
-  adminctl/     one-off provisioning CLI (create admin accounts, init the self-custody HD wallet seed)
+  adminctl/     one-off provisioning CLI (create admin accounts, make the HD wallet .env values)
 internal/
   ledger/       double-entry source of truth for every value movement
   tenant/       bank/fintech onboarding, KYB, API credentials
@@ -111,11 +111,14 @@ There's no self-service admin signup. Create the first admin account with:
 go run ./cmd/adminctl -email=you@example.com
 ```
 
-(a random password is generated and printed once if `-password` is omitted). To initialize the self-custody HD wallet seed:
+(a random password is generated and printed once if `-password` is omitted). HD (self-custody) wallets use v1's `.env` values, `HD_SEED_ENCRYPTION_KEY` and `HD_SEED_PHRASE_ENCRYPTED`. To make them for a new wallet, or from existing words on stdin:
 
 ```
 go run ./cmd/adminctl -init-wallet
+go run ./cmd/adminctl -encrypt-seed
 ```
+
+Both print the lines to add to `.env` and store nothing. A tenant's own parent mnemonic is set with `PUT /v2/admin/tenants/{id}/hd-parent`; their addresses are then derived from it and swept to its main address.
 
 ## API surface
 

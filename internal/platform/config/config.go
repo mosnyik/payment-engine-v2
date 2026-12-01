@@ -200,13 +200,14 @@ type CollectionProviderConfig struct {
 type TreasuryConfig struct {
 	Busha CollectionProviderConfig
 
-	// HDWalletSeedEncryptionKey decrypts the singleton hd_wallet_seed row
-	// (see internal/treasury.LoadHDWalletSeed) — same interim
-	// key-in-config pattern as TenantSecretEncryptionKey, structurally
-	// separated from the ciphertext it protects (which lives in the DB,
-	// not here), fixing the exact v1 audit gap where both sat in the same
-	// .env file.
+	// HDWalletSeedEncryptionKey (HD_SEED_ENCRYPTION_KEY, 32 bytes hex)
+	// decrypts HDSeedPhraseEncrypted and the tenant-supplied parent
+	// mnemonics stored in treasury_hd_parents.
 	HDWalletSeedEncryptionKey []byte
+	// HDSeedPhraseEncrypted (HD_SEED_PHRASE_ENCRYPTED) is the platform's
+	// BIP39 mnemonic, AES-256-GCM encrypted in v1's iv:authTag:ciphertext
+	// format — the same .env values as v1. Empty leaves HD wallets off.
+	HDSeedPhraseEncrypted string
 
 	Bitcoin  ChainConfig
 	Ethereum ChainConfig
@@ -485,28 +486,33 @@ func Load(source Source) (*Config, error) {
 		CurrentRateInterval: durationOrDefault(source, "RATE_CURRENT_RATE_INTERVAL", 15*time.Minute, &errs),
 	}
 
-	// Optional, unlike TENANT_SECRET_ENCRYPTION_KEY — self-custody has no
-	// HTTP routes wired yet (see internal/treasury package doc), so a
-	// deployment that never sets this simply can't call LoadHDWalletSeed,
-	// not a startup failure. Validated the same way when present, though:
-	// a malformed key here is exactly as dangerous as a malformed tenant
-	// key, just not yet load-bearing for every deployment.
-	hdWalletSeedEncryptionKeyHex := stringOrDefault(source, "HD_WALLET_SEED_ENCRYPTION_KEY", "")
+	// Optional: without them HD (self-custody) wallets stay off. Same names
+	// and format as v1; HD_WALLET_SEED_ENCRYPTION_KEY is the older v2 name
+	// for the key, still read as a fallback.
+	hdWalletSeedEncryptionKeyHex := stringOrDefault(source, "HD_SEED_ENCRYPTION_KEY", "")
+	if hdWalletSeedEncryptionKeyHex == "" {
+		hdWalletSeedEncryptionKeyHex = stringOrDefault(source, "HD_WALLET_SEED_ENCRYPTION_KEY", "")
+	}
 	var hdWalletSeedEncryptionKey []byte
 	if hdWalletSeedEncryptionKeyHex != "" {
 		key, err := hex.DecodeString(hdWalletSeedEncryptionKeyHex)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("HD_WALLET_SEED_ENCRYPTION_KEY: invalid hex: %v", err))
+			errs = append(errs, fmt.Sprintf("HD_SEED_ENCRYPTION_KEY: invalid hex: %v", err))
 		} else if len(key) != 32 {
-			errs = append(errs, fmt.Sprintf("HD_WALLET_SEED_ENCRYPTION_KEY: must decode to 32 bytes, got %d", len(key)))
+			errs = append(errs, fmt.Sprintf("HD_SEED_ENCRYPTION_KEY: must decode to 32 bytes, got %d", len(key)))
 		} else {
 			hdWalletSeedEncryptionKey = key
 		}
+	}
+	hdSeedPhraseEncrypted := strings.TrimSpace(stringOrDefault(source, "HD_SEED_PHRASE_ENCRYPTED", ""))
+	if hdSeedPhraseEncrypted != "" && hdWalletSeedEncryptionKeyHex == "" {
+		errs = append(errs, "HD_SEED_PHRASE_ENCRYPTED is set but HD_SEED_ENCRYPTION_KEY is not")
 	}
 
 	treasury := TreasuryConfig{
 		Busha:                     loadCollectionProviderConfig(source, "BUSHA_TREASURY"),
 		HDWalletSeedEncryptionKey: hdWalletSeedEncryptionKey,
+		HDSeedPhraseEncrypted:     hdSeedPhraseEncrypted,
 		Bitcoin:                   loadChainConfig(source, "BITCOIN", 2),
 		Ethereum:                  loadChainConfig(source, "ETHEREUM", 12),
 		BSC:                       loadChainConfig(source, "BSC", 15),

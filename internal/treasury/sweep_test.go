@@ -2,7 +2,7 @@ package treasury
 
 import (
 	"context"
-	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,45 +118,6 @@ func TestMarkDepositsSwept_ExcludesFromFutureQueries(t *testing.T) {
 	}
 }
 
-func TestSweepDestination_UpsertRoundTrip(t *testing.T) {
-	pool := openTestPool(t)
-	s := New(pool, corridor.New(pool), Config{})
-	ctx := context.Background()
-	chain := "ethereum_" + uniqueAsset(t)
-
-	if err := s.SetSweepDestination(ctx, chain, "USDT", "0xcold1"); err != nil {
-		t.Fatalf("set destination: %v", err)
-	}
-	got, err := s.getSweepDestination(ctx, chain, "USDT")
-	if err != nil {
-		t.Fatalf("get destination: %v", err)
-	}
-	if got != "0xcold1" {
-		t.Fatalf("expected 0xcold1, got %s", got)
-	}
-
-	// Re-set — must update in place, not error.
-	if err := s.SetSweepDestination(ctx, chain, "USDT", "0xcold2"); err != nil {
-		t.Fatalf("re-set destination: %v", err)
-	}
-	got2, err := s.getSweepDestination(ctx, chain, "USDT")
-	if err != nil {
-		t.Fatalf("get destination after re-set: %v", err)
-	}
-	if got2 != "0xcold2" {
-		t.Fatalf("expected updated 0xcold2, got %s", got2)
-	}
-}
-
-func TestGetSweepDestination_NotConfigured(t *testing.T) {
-	pool := openTestPool(t)
-	s := New(pool, corridor.New(pool), Config{})
-	_, err := s.getSweepDestination(context.Background(), "ethereum", "DOES_NOT_EXIST_"+uniqueAsset(t))
-	if !errors.Is(err, ErrNoSweepDestination) {
-		t.Fatalf("expected ErrNoSweepDestination, got %v", err)
-	}
-}
-
 func TestPersistAndUpdateSweep_RoundTrip(t *testing.T) {
 	pool := openTestPool(t)
 	s := New(pool, corridor.New(pool), Config{})
@@ -234,18 +195,20 @@ func TestExecuteSweep_NoSweepableDepositsIsNoOp(t *testing.T) {
 	}
 }
 
-func TestExecuteSweep_NoDestinationConfigured(t *testing.T) {
+// A reservation whose address we never derived has no key and no sweep
+// destination: the sweep refuses rather than signing with a wrong key.
+func TestExecuteSweep_RefusesAddressWeDidNotDerive(t *testing.T) {
 	pool := openTestPool(t)
 	s := New(pool, corridor.New(pool), Config{})
 	storeWithSeed(t, s)
 	_, corridorID := setupCorridor(t, pool)
-	address := "addr-nodest-" + uniqueAsset(t)
+	address := "addr-unknown-" + uniqueAsset(t)
 	reservationID := insertTestReservation(t, pool, corridorID, wallet.Ethereum, address)
-	insertConfirmedDeposit(t, s, reservationID, "tx-nodest", decimal.NewFromInt(100), time.Now())
+	insertConfirmedDeposit(t, s, reservationID, "tx-unknown", decimal.NewFromInt(100), time.Now())
 
 	sweeper := NewSweeper(s, SweepConfig{}, nil, nil, nil)
 	err := sweeper.ExecuteSweep(context.Background(), reservationID)
-	if !errors.Is(err, ErrNoSweepDestination) {
-		t.Fatalf("expected ErrNoSweepDestination, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not an address we derived") {
+		t.Fatalf("expected the sweep to refuse an address we never derived, got %v", err)
 	}
 }

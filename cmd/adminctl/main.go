@@ -2,9 +2,13 @@
 // create one — there is deliberately no public HTTP admin-signup endpoint
 // (see internal/platform/adminauth), since admin credentials gate wallet
 // config, compliance decisions, and manual settlement.
+//
+// It also produces the HD wallet .env values (v1's format): -init-wallet
+// makes a new mnemonic, -encrypt-seed encrypts one read from stdin.
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,7 +17,6 @@ import (
 	"log"
 	"os"
 
-	"github.com/sirfi/payment-engine-v2/internal/corridor"
 	"github.com/sirfi/payment-engine-v2/internal/platform/adminauth"
 	"github.com/sirfi/payment-engine-v2/internal/platform/config"
 	"github.com/sirfi/payment-engine-v2/internal/platform/db"
@@ -24,18 +27,19 @@ import (
 func main() {
 	email := flag.String("email", "", "admin email (required, unless -init-wallet)")
 	password := flag.String("password", "", "admin password (optional — a random one is generated and printed once if omitted)")
-	initWallet := flag.Bool("init-wallet", false, "provision the self-custody HD wallet seed (one-time; requires HD_WALLET_SEED_ENCRYPTION_KEY)")
+	initWallet := flag.Bool("init-wallet", false, "generate a new HD wallet mnemonic and print its HD_SEED_PHRASE_ENCRYPTED value (stores nothing)")
+	encryptSeed := flag.Bool("encrypt-seed", false, "read an existing mnemonic from stdin and print its HD_SEED_PHRASE_ENCRYPTED value (stores nothing)")
 	flag.Parse()
 
-	if *initWallet {
-		if err := runInitWallet(); err != nil {
+	if *initWallet || *encryptSeed {
+		if err := runSeedValues(*initWallet); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
 	if *email == "" {
-		fmt.Fprintln(os.Stderr, "usage: adminctl -email=you@example.com [-password=...]\n   or: adminctl -init-wallet")
+		fmt.Fprintln(os.Stderr, "usage: adminctl -email=you@example.com [-password=...]\n   or: adminctl -init-wallet\n   or: adminctl -encrypt-seed")
 		os.Exit(1)
 	}
 
@@ -84,48 +88,75 @@ func run(email, password string) error {
 	return nil
 }
 
-// runInitWallet provisions the self-custody HD wallet seed: generates a
-// new BIP39 mnemonic, encrypts it, and persists the ciphertext as the
-// singleton hd_wallet_seed row. One-time — a second run fails clearly
-// (ErrHDWalletAlreadyInitialized) rather than silently doing nothing,
-// since silently no-op-ing a wallet-provisioning command would be a bad
-// surprise. The mnemonic itself is printed exactly once and never
-// logged again — same discipline as CreateAdmin's generated password.
-func runInitWallet() error {
-	cfg, err := config.LoadEnv()
+// runSeedValues prints the .env lines for the platform HD wallet, in v1's
+// format: HD_SEED_PHRASE_ENCRYPTED, and HD_SEED_ENCRYPTION_KEY too when
+// none is configured yet (a fresh random key). generate makes a new
+// 24-word mnemonic and prints it once, to be written down offline;
+// otherwise the mnemonic is read from stdin. Nothing is stored.
+func runSeedValues(generate bool) error {
+	key, err := configuredSeedKey()
 	if err != nil {
 		return err
 	}
-	if len(cfg.Treasury.HDWalletSeedEncryptionKey) == 0 {
-		return fmt.Errorf("adminctl: HD_WALLET_SEED_ENCRYPTION_KEY must be set (32 bytes hex) before running -init-wallet")
+	newKey := key == nil
+	if newKey {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return fmt.Errorf("adminctl: generate key: %w", err)
+		}
 	}
 
-	ctx := context.Background()
-	pool, err := db.Open(ctx, cfg.DatabaseURL)
+	var mnemonic string
+	if generate {
+		if mnemonic, err = wallet.GenerateMnemonic(); err != nil {
+			return fmt.Errorf("adminctl: generate mnemonic: %w", err)
+		}
+	} else {
+		fmt.Fprintln(os.Stderr, "Paste the mnemonic (one line), then Enter:")
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return fmt.Errorf("adminctl: read mnemonic: %w", err)
+		}
+		mnemonic = line
+	}
+	encrypted, err := treasury.EncryptHDSeed(mnemonic, key)
 	if err != nil {
-		return err
-	}
-	defer pool.Close()
-
-	if err := db.Migrate(cfg.DatabaseURL, "migrations"); err != nil {
-		return err
+		return fmt.Errorf("adminctl: %w", err)
 	}
 
-	mnemonic, err := wallet.GenerateMnemonic()
-	if err != nil {
-		return fmt.Errorf("adminctl: generate mnemonic: %w", err)
+	if generate {
+		fmt.Printf("Mnemonic (shown once — write it down and store it offline):\n\n  %s\n\n", mnemonic)
+		fmt.Println("It is the only way to recover funds at our HD addresses if the .env is lost.")
+		fmt.Println()
 	}
-
-	corridorStore := corridor.New(pool)
-	treasuryStore := treasury.New(pool, corridorStore, treasury.Config{})
-	if err := treasuryStore.InitializeHDWalletSeed(ctx, mnemonic, cfg.Treasury.HDWalletSeedEncryptionKey); err != nil {
-		return fmt.Errorf("adminctl: initialize hd wallet seed: %w", err)
+	fmt.Println("Add to .env:")
+	if newKey {
+		fmt.Printf("HD_SEED_ENCRYPTION_KEY=%s\n", hex.EncodeToString(key))
 	}
-
-	fmt.Println("HD wallet seed initialized.")
-	fmt.Printf("Mnemonic (shown once — write it down and store it offline, e.g. printed on paper in a safe):\n\n  %s\n\n", mnemonic)
-	fmt.Println("This mnemonic is the only way to recover self-custodied funds if the database and its backups are ever lost. It is not stored anywhere in plaintext by this system.")
+	fmt.Printf("HD_SEED_PHRASE_ENCRYPTED=%s\n", encrypted)
 	return nil
+}
+
+// configuredSeedKey returns HD_SEED_ENCRYPTION_KEY when .env sets one, or
+// nil — without requiring the rest of the server config.
+func configuredSeedKey() ([]byte, error) {
+	cfg, err := config.LoadEnv()
+	if err == nil {
+		if len(cfg.Treasury.HDWalletSeedEncryptionKey) > 0 {
+			return cfg.Treasury.HDWalletSeedEncryptionKey, nil
+		}
+		return nil, nil
+	}
+	for _, name := range []string{"HD_SEED_ENCRYPTION_KEY", "HD_WALLET_SEED_ENCRYPTION_KEY"} {
+		if v := os.Getenv(name); v != "" {
+			key, err := hex.DecodeString(v)
+			if err != nil || len(key) != 32 {
+				return nil, fmt.Errorf("adminctl: %s must be 32 bytes hex", name)
+			}
+			return key, nil
+		}
+	}
+	return nil, nil
 }
 
 func randomPassword() (string, error) {

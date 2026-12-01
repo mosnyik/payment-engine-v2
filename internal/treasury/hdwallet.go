@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -13,79 +14,76 @@ import (
 )
 
 var (
-	// ErrHDWalletAlreadyInitialized guards the hd_wallet_seed singleton —
-	// InitializeHDWalletSeed is a one-time operation (adminctl -init-wallet).
-	ErrHDWalletAlreadyInitialized = errors.New("treasury: hd wallet seed already initialized")
-	// ErrHDWalletNotInitialized means no seed has been provisioned yet —
-	// self-custody stays disabled until adminctl -init-wallet has run.
+	// ErrHDWalletNotInitialized means no platform seed is loaded
+	// (HD_SEED_PHRASE_ENCRYPTED / HD_SEED_ENCRYPTION_KEY unset) — HD
+	// (self-custody) addresses stay off until it is.
 	ErrHDWalletNotInitialized = errors.New("treasury: hd wallet seed not initialized")
+	// ErrInvalidMnemonic: not a valid BIP39 mnemonic.
+	ErrInvalidMnemonic = errors.New("treasury: invalid BIP39 mnemonic")
 )
 
-// InitializeHDWalletSeed encrypts mnemonic with encryptionKey and persists
-// it as the singleton hd_wallet_seed row. One-time — called only by
-// adminctl -init-wallet. Fixes the exact audit gap v1 had (ciphertext and
-// key colocated in the same .env): the ciphertext lands here, in the DB;
-// the key lives in config (HD_WALLET_SEED_ENCRYPTION_KEY), never together.
-func (s *Store) InitializeHDWalletSeed(ctx context.Context, mnemonic string, encryptionKey []byte) error {
+// EncryptHDSeed validates mnemonic and encrypts it with encryptionKey in
+// v1's iv:authTag:ciphertext format — the value for HD_SEED_PHRASE_ENCRYPTED
+// (adminctl -init-wallet / -encrypt-seed).
+func EncryptHDSeed(mnemonic string, encryptionKey []byte) (string, error) {
+	mnemonic = normalizeMnemonic(mnemonic)
+	if _, err := wallet.NewSeed(mnemonic); err != nil {
+		return "", ErrInvalidMnemonic
+	}
 	aesgcm, err := crypto.NewAESGCM(encryptionKey)
 	if err != nil {
-		return fmt.Errorf("treasury: build seed encryptor: %w", err)
+		return "", fmt.Errorf("treasury: build seed encryptor: %w", err)
 	}
-	ciphertext, err := aesgcm.Encrypt(mnemonic)
-	if err != nil {
-		return fmt.Errorf("treasury: encrypt seed: %w", err)
-	}
-
-	_, err = s.pool.Exec(ctx,
-		`INSERT INTO hd_wallet_seed (id, mnemonic_ciphertext) VALUES (1, $1)`,
-		ciphertext,
-	)
-	if err != nil {
-		if isUniqueViolation(err) {
-			return ErrHDWalletAlreadyInitialized
-		}
-		return fmt.Errorf("treasury: persist seed: %w", err)
-	}
-	return nil
+	return aesgcm.EncryptV1(mnemonic)
 }
 
-// LoadHDWalletSeed decrypts the persisted seed with encryptionKey and
-// holds it in memory for the lifetime of the Store — self-custody address
-// derivation and sweep signing are disabled until this succeeds. Call once
-// at startup, after config is loaded.
-func (s *Store) LoadHDWalletSeed(ctx context.Context, encryptionKey []byte) error {
-	var ciphertext string
-	err := s.pool.QueryRow(ctx, `SELECT mnemonic_ciphertext FROM hd_wallet_seed WHERE id = 1`).Scan(&ciphertext)
-	if errors.Is(err, pgx.ErrNoRows) {
+// LoadHDWalletSeed decrypts the platform seed (HD_SEED_PHRASE_ENCRYPTED, v1
+// format) with encryptionKey (HD_SEED_ENCRYPTION_KEY) and holds it in
+// memory for the lifetime of the Store. The same key encrypts the parent
+// mnemonics tenants hand us (treasury_hd_parents). Call once at startup;
+// HD addresses and sweep signing are disabled until it succeeds.
+func (s *Store) LoadHDWalletSeed(encrypted string, encryptionKey []byte) error {
+	if strings.TrimSpace(encrypted) == "" {
 		return ErrHDWalletNotInitialized
 	}
-	if err != nil {
-		return fmt.Errorf("treasury: load seed: %w", err)
-	}
-
 	aesgcm, err := crypto.NewAESGCM(encryptionKey)
 	if err != nil {
 		return fmt.Errorf("treasury: build seed decryptor: %w", err)
 	}
-	mnemonic, err := aesgcm.Decrypt(ciphertext)
+	mnemonic, err := aesgcm.DecryptV1(encrypted)
 	if err != nil {
-		return fmt.Errorf("treasury: decrypt seed: %w", err)
+		return fmt.Errorf("treasury: decrypt HD_SEED_PHRASE_ENCRYPTED (wrong HD_SEED_ENCRYPTION_KEY?): %w", err)
 	}
-
-	seed, err := wallet.NewSeed(mnemonic)
+	seed, err := wallet.NewSeed(normalizeMnemonic(mnemonic))
 	if err != nil {
-		return fmt.Errorf("treasury: rebuild seed: %w", err)
+		return fmt.Errorf("treasury: HD_SEED_PHRASE_ENCRYPTED does not hold a valid mnemonic: %w", err)
 	}
+	s.hd.mu.Lock()
+	defer s.hd.mu.Unlock()
 	s.seed = seed
+	s.hd.cipher = aesgcm
 	return nil
 }
 
-// Close releases the Store's held resources — zeroes the decrypted HD
-// wallet seed, if one was loaded (see wallet.Seed.Close).
+// HDWalletEnabled reports whether a platform seed is loaded.
+func (s *Store) HDWalletEnabled() bool { return s.seed != nil }
+
+// Close releases the Store's held resources — zeroes the decrypted
+// platform seed and any cached tenant parent seeds.
 func (s *Store) Close() {
 	if s.seed != nil {
 		s.seed.Close()
 	}
+	s.hd.mu.Lock()
+	defer s.hd.mu.Unlock()
+	for id, seed := range s.hd.parents {
+		seed.Close()
+		delete(s.hd.parents, id)
+	}
+}
+
+func normalizeMnemonic(m string) string {
+	return strings.ToLower(strings.Join(strings.Fields(m), " "))
 }
 
 // getOrAllocateTenantAccount returns tenantID's assigned HD account number
@@ -132,25 +130,32 @@ func (s *Store) getOrAllocateTenantAccount(ctx context.Context, tenantID uuid.UU
 	return uint32(account), nil
 }
 
-// allocateOrReuseAddress returns a self-custody deposit address for
-// tenantID on chain, reusing a currently-unreserved previously-derived
-// address from that tenant's own pool when one exists (ARCHITECTURE.md
-// §3: "Reuse per end-user") and deriving a new HD index only when none is
-// free. Safe under concurrent callers: the actual safety net is the
-// partial unique index on treasury_address_reservations(address) WHERE
-// status = 'reserved' (see migration 000011) — a race here degrades to a
-// persistReservation error, not a silently double-booked address, which
-// is the actual audit-lesson-3 fix; this function's reuse-first check is
-// an optimization on top of it, not the safety mechanism itself.
+// allocateOrReuseAddress returns a deposit address for tenantID on chain:
+// a currently-unreserved address already derived from the tenant's current
+// parent when one exists (ARCHITECTURE.md §3: "Reuse per end-user"),
+// otherwise a newly derived one. The parent is the mnemonic the tenant
+// handed us when one is active (treasury_hd_parents), otherwise the
+// tenant's own account under the platform seed. Concurrent callers can pick
+// the same free address; the partial unique index on
+// treasury_address_reservations(address) WHERE status = 'reserved' lets
+// only one reserve it, and ReserveAddress retries the loser.
 func (s *Store) allocateOrReuseAddress(ctx context.Context, tenantID uuid.UUID, chain wallet.Chain) (string, error) {
 	if s.seed == nil {
 		return "", ErrHDWalletNotInitialized
 	}
+	parentID, hasParent, err := s.activeHDParent(ctx, tenantID)
+	if err != nil {
+		return "", err
+	}
 
-	if addr, ok, err := s.findFreeDerivedAddress(ctx, tenantID, chain); err != nil {
+	if addr, ok, err := s.findFreeDerivedAddress(ctx, tenantID, chain, parentID, hasParent); err != nil {
 		return "", err
 	} else if ok {
 		return addr, nil
+	}
+
+	if hasParent {
+		return s.deriveFromTenantParent(ctx, tenantID, parentID, chain)
 	}
 
 	tenantAccount, err := s.getOrAllocateTenantAccount(ctx, tenantID)
@@ -175,7 +180,37 @@ func (s *Store) allocateOrReuseAddress(ctx context.Context, tenantID uuid.UUID, 
 	return addr, nil
 }
 
-func (s *Store) findFreeDerivedAddress(ctx context.Context, tenantID uuid.UUID, chain wallet.Chain) (string, bool, error) {
+func (s *Store) deriveFromTenantParent(ctx context.Context, tenantID, parentID uuid.UUID, chain wallet.Chain) (string, error) {
+	seed, err := s.parentSeed(ctx, parentID)
+	if err != nil {
+		return "", err
+	}
+	var next uint64
+	if err := s.pool.QueryRow(ctx,
+		`INSERT INTO treasury_hd_parent_indices (parent_id, chain, next_index) VALUES ($1, $2, 2)
+		 ON CONFLICT (parent_id, chain) DO UPDATE SET
+		   next_index = treasury_hd_parent_indices.next_index + 1,
+		   updated_at = now()
+		 RETURNING next_index - 1`,
+		parentID, string(chain),
+	).Scan(&next); err != nil {
+		return "", fmt.Errorf("treasury: allocate parent index for %s: %w", chain, err)
+	}
+	index := uint32(next)
+	addr, err := wallet.DeriveAddressAtAccount(seed, chain, tenantParentAccount, index)
+	if err != nil {
+		return "", fmt.Errorf("treasury: derive address for %s index %d: %w", chain, index, err)
+	}
+	if _, err := s.pool.Exec(ctx,
+		`INSERT INTO derived_addresses (chain, tenant_id, derivation_index, address, parent_id) VALUES ($1, $2, $3, $4, $5)`,
+		string(chain), tenantID, index, addr, parentID,
+	); err != nil {
+		return "", fmt.Errorf("treasury: persist derived address: %w", err)
+	}
+	return addr, nil
+}
+
+func (s *Store) findFreeDerivedAddress(ctx context.Context, tenantID uuid.UUID, chain wallet.Chain, parentID uuid.UUID, hasParent bool) (string, bool, error) {
 	var addr string
 	err := s.pool.QueryRow(ctx,
 		`SELECT da.address
@@ -183,9 +218,10 @@ func (s *Store) findFreeDerivedAddress(ctx context.Context, tenantID uuid.UUID, 
 		 LEFT JOIN treasury_address_reservations r
 		   ON r.address = da.address AND r.status = 'reserved'
 		 WHERE da.chain = $1 AND da.tenant_id = $2 AND r.id IS NULL
+		   AND (($3 AND da.parent_id = $4) OR (NOT $3 AND da.parent_id IS NULL))
 		 ORDER BY da.derivation_index ASC
 		 LIMIT 1`,
-		string(chain), tenantID,
+		string(chain), tenantID, hasParent, parentID,
 	).Scan(&addr)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
@@ -227,7 +263,7 @@ type selfCustodyProvider struct {
 }
 
 func (p *selfCustodyProvider) Name() string    { return "self_custody_wallet" }
-func (p *selfCustodyProvider) IsEnabled() bool { return p.store.seed != nil }
+func (p *selfCustodyProvider) IsEnabled() bool { return p.store.HDWalletEnabled() }
 
 // CustodyType is required by the CollectionProvider interface's shared
 // shape (see providers.go) even though self-custody's actual custody
@@ -238,8 +274,9 @@ func (p *selfCustodyProvider) CustodyType() CustodyType { return CustodyTypeSelf
 // constants ("bitcoin"/"ethereum"/"bsc"/"tron") — the convention this
 // package establishes for corridor.crypto_network on self-custody-bound
 // corridors, since no other convention was already fixed elsewhere.
-// Derives from tenantID's own segregated HD account (see
-// getOrAllocateTenantAccount) — never the platform-level account.
+// Derives from the tenant's parent — the mnemonic they handed us, or their
+// own account under the platform seed (see allocateOrReuseAddress) — never
+// the platform-level accounts.
 func (p *selfCustodyProvider) ReserveAddress(ctx context.Context, tenantID uuid.UUID, _, cryptoNetwork string) (ProviderAddress, error) {
 	chain, _ := wallet.ChainForNetwork(cryptoNetwork)
 	switch chain {

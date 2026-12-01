@@ -80,6 +80,15 @@ func run() error {
 		TenantWebhookMaxRetries: cfg.Treasury.TenantWebhookMaxRetries,
 		SandboxMode:             cfg.SandboxMode,
 	})
+	// The HD seed, for sweeps to sign with; same .env
+	// values and fail-at-startup rule as cmd/server.
+	if cfg.Treasury.HDSeedPhraseEncrypted != "" {
+		if err := treasuryStore.LoadHDWalletSeed(cfg.Treasury.HDSeedPhraseEncrypted, cfg.Treasury.HDWalletSeedEncryptionKey); err != nil {
+			return err
+		}
+	}
+	defer treasuryStore.Close()
+
 	// Publishing only: deposit events land in the outbox for cmd/server.
 	treasuryStore.SetEventBus(eventbus.New(pool, cfg.EventbusBatchSize))
 	treasuryStore.SetTenantWebhookLookup(tenantWebhooks{store: tenantStore})

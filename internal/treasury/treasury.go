@@ -159,6 +159,9 @@ type Store struct {
 	// nil until then — the self-custody provider stays disabled (see
 	// selfCustodyProvider.IsEnabled) until a seed has been loaded.
 	seed *wallet.Seed
+	// hd holds the key that decrypts tenant parent mnemonics and the
+	// decrypted parents themselves (see hd_parent.go).
+	hd hdState
 
 	// tenantWebhooks resolves a tenant's webhook URL/signing secret for
 	// tenant-custom-wallet deposit notifications (see tenant_notify.go).
@@ -279,17 +282,26 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 		if !ok || !provider.IsEnabled() {
 			continue
 		}
-		var addr ProviderAddress
-		if quoted, ok := provider.(quotedCollectionProvider); ok && len(requests) > 0 {
-			addr, err = quoted.ReserveDeposit(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork, requests[0])
-		} else {
-			addr, err = provider.ReserveAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+		// An HD address picked as free can be reserved by a concurrent
+		// request first (one open reservation per address); pick again —
+		// the next pass skips it — rather than fail this one.
+		for attempt := 1; ; attempt++ {
+			var addr ProviderAddress
+			if quoted, ok := provider.(quotedCollectionProvider); ok && len(requests) > 0 {
+				addr, err = quoted.ReserveDeposit(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork, requests[0])
+			} else {
+				addr, err = provider.ReserveAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+			}
+			if err != nil {
+				lastErr = err
+				break
+			}
+			r, err := s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
+			if isUniqueViolation(err) && provider.CustodyType() == CustodyTypeSelf && attempt < maxHDReserveAttempts {
+				continue
+			}
+			return r, err
 		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
 	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("%w: last error: %v", ErrNoProviderAvailable, lastErr)

@@ -76,6 +76,7 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	sth := &settlementHandlers{settlement: stores.settlement}
 	th := &treasuryHandlers{treasury: stores.treasury}
 	mch := &merchantCollectionHandlers{treasury: stores.treasury}
+	hdw := &hdWalletHandlers{treasury: stores.treasury, admin: stores.admin}
 	nh := &notificationHandlers{notification: stores.notification}
 	lh := &ledgerHandlers{ledger: stores.ledger}
 	rh := &rateHandlers{rate: stores.rate, corridor: stores.corridor}
@@ -208,6 +209,10 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Post("/settlements/{settlementID}/complete", sth.completeSettlement)
 		admin.Get("/tenants/{tenantID}/merchant-collection", mch.get)
 		admin.Put("/tenants/{tenantID}/merchant-collection", mch.update)
+		admin.Get("/hd-wallet", hdw.platform)
+		admin.Get("/tenants/{tenantID}/hd-parent", hdw.getParent)
+		admin.Put("/tenants/{tenantID}/hd-parent", hdw.setParent)
+		admin.Delete("/tenants/{tenantID}/hd-parent", hdw.clearParent)
 		admin.Post("/settlements/reversals/{reversalID}/resolve", sth.resolveReversal)
 		admin.Get("/notifications/deliveries", nh.listDeliveries)
 		admin.Post("/notifications/deliveries/{deliveryID}/retry", nh.retryDelivery)
