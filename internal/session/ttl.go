@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/sirfi/payment-engine-v2/internal/treasury"
+
 	"github.com/sirfi/payment-engine-v2/internal/platform/eventbus"
 )
 
@@ -59,16 +61,43 @@ func (j *TTLJob) sweepOnce(ctx context.Context) error {
 // deliberately not included here: its own corridor-configured timeout
 // (expireTimedOutHolds, below) governs it, not this fixed clock — a hold
 // review often legitimately outlives 30 minutes.
+//
+// An expired merchant-collection session also releases its reservation: a
+// merchant's wallet is reused for every session, and an address can only
+// have one open reservation (idx_treasury_reservations_open_address), so
+// leaving it reserved would block that wallet for good.
 func (s *Store) expirePreDeposit(ctx context.Context) error {
 	cutoff := time.Now().Add(-SessionTTL)
-	_, err := s.pool.Exec(ctx,
+	rows, err := s.pool.Query(ctx,
 		`UPDATE sessions SET status = 'expired', updated_at = now()
 		 WHERE status IN ('screening', 'pending') AND (created_at < $1
-		   OR (deposit_instructions->>'expires_at')::timestamptz < now())`,
+		   OR (deposit_instructions->>'expires_at')::timestamptz < now())
+		 RETURNING deposit_reservation_id, collection_mode`,
 		cutoff,
 	)
 	if err != nil {
 		return fmt.Errorf("session: expire pre-deposit: %w", err)
+	}
+	var release []uuid.UUID
+	for rows.Next() {
+		var reservationID *uuid.UUID
+		var mode string
+		if err := rows.Scan(&reservationID, &mode); err != nil {
+			rows.Close()
+			return fmt.Errorf("session: expire pre-deposit: scan: %w", err)
+		}
+		if reservationID != nil && mode == treasury.CollectionModeMerchant {
+			release = append(release, *reservationID)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("session: expire pre-deposit: %w", err)
+	}
+	for _, id := range release {
+		if err := s.treasuryStore.ReleaseReservation(ctx, id); err != nil {
+			return fmt.Errorf("session: release expired merchant reservation: %w", err)
+		}
 	}
 	return nil
 }

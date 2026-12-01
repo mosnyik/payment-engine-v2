@@ -53,6 +53,10 @@ type AddressReservation struct {
 	// to send — what the watcher ranks candidate transactions against.
 	// nil when the reservation was made without a quote.
 	ExpectedAmount *decimal.Decimal
+	// CollectionMode is CollectionModeMerchant when the tenant's merchant
+	// collection setting put this address on its own wallet (set by
+	// ReserveAddress; not stored on the reservation — sessions keep it).
+	CollectionMode string
 }
 
 // DepositInstructions is the caller-facing shape returned by
@@ -68,6 +72,10 @@ type DepositInstructions struct {
 	AddressTag    string     `json:"address_tag,omitempty"`
 	Amount        string     `json:"amount"`
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	// CollectionMode is CollectionModeMerchant when the address is the
+	// tenant's own wallet (we never hold the crypto), else
+	// CollectionModePlatform. Not part of the stored instructions.
+	CollectionMode string `json:"-"`
 }
 
 // Deposit is the webhook-driven state of one deposit against a
@@ -130,6 +138,9 @@ type ChainConfig struct {
 // WatcherConfig mirrors config.WatcherConfig — see watcher.go.
 type WatcherConfig struct {
 	PollInterval time.Duration
+	// MaxWatchAge stops polling an address this long after it was issued
+	// if no payment has been seen at it. Zero means no limit.
+	MaxWatchAge time.Duration
 }
 
 // SweepConfig mirrors config.SweepConfig — see sweep.go.
@@ -229,6 +240,34 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 		return nil, fmt.Errorf("treasury: reserve address: %w", err)
 	}
 
+	var expected *decimal.Decimal
+	if len(requests) > 0 && requests[0].Amount.IsPositive() {
+		amount := requests[0].Amount
+		expected = &amount
+	}
+
+	// Merchant collection: the tenant's own wallet, whatever the corridor's
+	// bindings say, and never a fallback to one of our addresses.
+	merchant, err := s.merchantCollectionMode(ctx, tenantID, corr.CryptoAsset)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: reserve address: %w", err)
+	}
+	if merchant {
+		addr, err := s.merchantWalletFor(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+		if err != nil {
+			return nil, err
+		}
+		r, err := s.persistReservation(ctx, tenantID, corridorID, s.providers["tenant_provided_wallet"], corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
+		if isUniqueViolation(err) {
+			return nil, ErrAddressInUse
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.CollectionMode = CollectionModeMerchant
+		return r, nil
+	}
+
 	bindings, err := s.corridorStore.ListActiveProviders(ctx, corridorID, corridor.ProviderTypeCollection)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: reserve address: %w", err)
@@ -249,11 +288,6 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 		if err != nil {
 			lastErr = err
 			continue
-		}
-		var expected *decimal.Decimal
-		if len(requests) > 0 && requests[0].Amount.IsPositive() {
-			amount := requests[0].Amount
-			expected = &amount
 		}
 		return s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
 	}
@@ -326,16 +360,28 @@ func (s *Store) GetDepositInstructions(ctx context.Context, tenantID, corridorID
 		return nil, err
 	}
 	return &DepositInstructions{
-		Amount:        r.Amount,
-		ExpiresAt:     r.ExpiresAt,
-		ReservationID: r.ID,
-		TenantID:      r.TenantID,
-		ProviderName:  r.ProviderName,
-		CryptoAsset:   r.CryptoAsset,
-		CryptoNetwork: r.CryptoNetwork,
-		Address:       r.Address,
-		AddressTag:    r.AddressTag,
+		Amount:         r.Amount,
+		ExpiresAt:      r.ExpiresAt,
+		ReservationID:  r.ID,
+		TenantID:       r.TenantID,
+		ProviderName:   r.ProviderName,
+		CryptoAsset:    r.CryptoAsset,
+		CryptoNetwork:  r.CryptoNetwork,
+		Address:        r.Address,
+		AddressTag:     r.AddressTag,
+		CollectionMode: collectionModeFor(r),
 	}, nil
+}
+
+// collectionModeFor: merchant only when the tenant's own merchant
+// collection setting chose the address. A corridor bound to
+// tenant_provided_wallet keeps settling through the payout pipeline as
+// before.
+func collectionModeFor(r *AddressReservation) string {
+	if r.CollectionMode == CollectionModeMerchant {
+		return CollectionModeMerchant
+	}
+	return CollectionModePlatform
 }
 
 // RecordCustodyBalance upserts the latest balance a partner-custodied

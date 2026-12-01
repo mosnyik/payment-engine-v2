@@ -91,23 +91,32 @@ type settlementResponse struct {
 	TenantPayableAmount string    `json:"tenant_payable_amount"`
 	AttemptCount        int       `json:"attempt_count"`
 	OpsPaged            bool      `json:"ops_paged"`
-	CreatedAt           string    `json:"created_at"`
+	// Merchant collection only: 2Settle's spread the merchant owes.
+	MerchantProfitAmount    string `json:"merchant_profit_amount,omitempty"`
+	MerchantProfitEstimated bool   `json:"merchant_profit_estimated,omitempty"`
+	CreatedAt               string `json:"created_at"`
 }
 
 func toSettlementResponse(st *settlement.Settlement) settlementResponse {
+	profit := ""
+	if st.MerchantProfitAmount.Valid {
+		profit = st.MerchantProfitAmount.Decimal.String()
+	}
 	return settlementResponse{
-		ID:                  st.ID,
-		SessionID:           st.SessionID,
-		TenantID:            st.TenantID,
-		Status:              string(st.Status),
-		CryptoAsset:         st.CryptoAsset,
-		CryptoAmount:        st.CryptoAmount.String(),
-		FiatCurrency:        st.FiatCurrency,
-		FiatValue:           st.FiatValue.String(),
-		TenantPayableAmount: st.TenantPayableAmount.String(),
-		AttemptCount:        st.AttemptCount,
-		OpsPaged:            st.OpsPagedAt != nil,
-		CreatedAt:           st.CreatedAt.Format(http.TimeFormat),
+		MerchantProfitAmount:    profit,
+		MerchantProfitEstimated: st.MerchantProfitEstimated,
+		ID:                      st.ID,
+		SessionID:               st.SessionID,
+		TenantID:                st.TenantID,
+		Status:                  string(st.Status),
+		CryptoAsset:             st.CryptoAsset,
+		CryptoAmount:            st.CryptoAmount.String(),
+		FiatCurrency:            st.FiatCurrency,
+		FiatValue:               st.FiatValue.String(),
+		TenantPayableAmount:     st.TenantPayableAmount.String(),
+		AttemptCount:            st.AttemptCount,
+		OpsPaged:                st.OpsPagedAt != nil,
+		CreatedAt:               st.CreatedAt.Format(http.TimeFormat),
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/sirfi/payment-engine-v2/internal/corridor"
 	"github.com/sirfi/payment-engine-v2/internal/ledger"
 	"github.com/sirfi/payment-engine-v2/internal/session"
+	"github.com/sirfi/payment-engine-v2/internal/treasury"
 )
 
 // settlementAccounts is the five ledger accounts one settlement's postings
@@ -144,6 +145,12 @@ func (s *Store) processSettlement(ctx context.Context, st *Settlement) error {
 		return fmt.Errorf("settlement: get rate lock: %w", err)
 	}
 	fiatValue := lock.CryptoToFiat(cryptoAmount)
+
+	// The crypto went to the tenant's own wallet: nothing for us to pay out
+	// and nothing to post — the merchant pays the recipient and our spread.
+	if sess.CollectionMode == treasury.CollectionModeMerchant {
+		return s.processMerchantSettlement(ctx, st, sess, cryptoAmount, lock, fiatValue)
+	}
 
 	// No fee is charged: the tenant is owed the full locked fiat value.
 	// 2Settle's margin is the spread already built into the locked rate

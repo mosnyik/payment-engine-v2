@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/sirfi/payment-engine-v2/internal/platform/db"
 	"github.com/sirfi/payment-engine-v2/internal/treasury"
 )
 
@@ -17,18 +18,43 @@ import (
 // does nothing — the ops email (notification's session.deposit_review)
 // still goes out.
 func (s *Store) AlertDepositReplaced(ctx context.Context, a treasury.ReplacedDepositAlert) error {
-	if s.telegram == nil {
+	return alertDepositReplaced(ctx, s.pool, s.telegram, a)
+}
+
+// telegramOpsAlerter is the same page for a process without a settlement
+// Store — the deposit watcher (cmd/watcher).
+type telegramOpsAlerter struct {
+	pool     *db.Pool
+	telegram *telegramNotifier
+}
+
+func (t *telegramOpsAlerter) AlertDepositReplaced(ctx context.Context, a treasury.ReplacedDepositAlert) error {
+	return alertDepositReplaced(ctx, t.pool, t.telegram, a)
+}
+
+// NewOpsAlerter returns the replace-by-fee Telegram page for the deposit
+// watcher, or nil when Telegram alerts aren't configured.
+func NewOpsAlerter(pool *db.Pool, cfg TelegramConfig) treasury.OpsAlerter {
+	t := newTelegramNotifier(cfg)
+	if t == nil {
+		return nil
+	}
+	return &telegramOpsAlerter{pool: pool, telegram: t}
+}
+
+func alertDepositReplaced(ctx context.Context, pool *db.Pool, telegram *telegramNotifier, a treasury.ReplacedDepositAlert) error {
+	if telegram == nil {
 		return nil
 	}
 	var sessionID uuid.UUID
-	err := s.pool.QueryRow(ctx, `SELECT id FROM sessions WHERE deposit_reservation_id = $1`, a.ReservationID).Scan(&sessionID)
+	err := pool.QueryRow(ctx, `SELECT id FROM sessions WHERE deposit_reservation_id = $1`, a.ReservationID).Scan(&sessionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil // reservation without a session (e.g. a raw address lease)
 	}
 	if err != nil {
 		return fmt.Errorf("settlement: find session for reservation %s: %w", a.ReservationID, err)
 	}
-	return s.telegram.sendMessage(ctx, depositReplacedMessage(sessionID, a), depositReplacedKeyboard(sessionID, a))
+	return telegram.sendMessage(ctx, depositReplacedMessage(sessionID, a), depositReplacedKeyboard(sessionID, a))
 }
 
 // depositReplacedKeyboard puts the values ops paste into an explorer or the

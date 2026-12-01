@@ -43,7 +43,22 @@ type telegramCall struct {
 func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
 	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 	var body map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		// sendPhoto/sendDocument: form fields as strings, the file as
+		// <field>_filename/<field>_size.
+		body = map[string]any{}
+		if err := r.ParseMultipartForm(64 << 20); err == nil {
+			for k, v := range r.MultipartForm.Value {
+				body[k] = v[0]
+			}
+			for k, fs := range r.MultipartForm.File {
+				body[k+"_filename"] = fs[0].Filename
+				body[k+"_size"] = fs[0].Size
+			}
+		}
+	} else {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
 	chatID := fmt.Sprint(body["chat_id"])
 	f.mu.Lock()
 	f.calls = append(f.calls, telegramCall{Method: method, Body: body})
@@ -55,7 +70,7 @@ func (f *fakeTelegram) handler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if method == "sendMessage" {
+	if method == "sendMessage" || method == "sendPhoto" || method == "sendDocument" {
 		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":%s}}}`, msgID, chatID)
 		return
 	}

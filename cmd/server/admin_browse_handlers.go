@@ -273,6 +273,7 @@ type adminSessionResponse struct {
 	SLABreachedAt        *string    `json:"sla_breached_at,omitempty"`
 	Description          string     `json:"description,omitempty"`
 	PayoutAccountName    string     `json:"payout_account_name,omitempty"`
+	CollectionMode       string     `json:"collection_mode"`
 	CreatedAt            string     `json:"created_at"`
 	UpdatedAt            string     `json:"updated_at"`
 }
@@ -292,6 +293,7 @@ func toAdminSessionResponse(s *session.Session) adminSessionResponse {
 		DepositReservationID: s.DepositReservationID,
 		Description:          s.Description,
 		PayoutAccountName:    s.PayoutAccountName,
+		CollectionMode:       s.CollectionMode,
 		CreatedAt:            s.CreatedAt.Format(http.TimeFormat),
 		UpdatedAt:            s.UpdatedAt.Format(http.TimeFormat),
 	}

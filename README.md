@@ -34,7 +34,7 @@ docs/           architecture and build-order docs
 
 ### Docker Compose (recommended)
 
-Brings up Postgres, the main server, and the rate fetcher as three independent containers:
+Brings up the main server, the deposit watcher and the rate fetcher as independent containers:
 
 ```
 docker compose up
@@ -47,6 +47,7 @@ docker compose up
   docker compose up payment-engine-v2
   ```
 - The rate fetcher (`ratefetcher`) is fully independent — it never needs the server running, only Postgres.
+- The deposit watcher (`deposit-watcher`, `cmd/watcher`) polls the chains for payments to the addresses the server issues. It restarts on its own, starts watching an address the moment it's issued (Postgres LISTEN/NOTIFY), and stops once the deposit is confirmed or the address has gone unpaid for `WATCHER_MAX_WATCH_AGE`. Enable the chains in `.env` (`BITCOIN_ENABLED`, `ETHEREUM_ENABLED`, `BSC_ENABLED`, `TRON_ENABLED` and their `*_API_URL`/`*_API_KEY`).
 
 ### Sandbox environment
 

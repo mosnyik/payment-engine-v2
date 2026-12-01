@@ -22,8 +22,9 @@ const ManualProviderName = "manual"
 
 var (
 	// ErrNotAwaitingManualPayout gates ManualSettle: only a settlement that
-	// was handed to the Telegram fallback, and hasn't been retried or
-	// settled since, can be marked paid by hand.
+	// was handed to the Telegram fallback (or, for a merchant-collected
+	// session, to the merchant) and hasn't been retried or settled since can
+	// be marked paid by hand.
 	ErrNotAwaitingManualPayout = errors.New("settlement: not awaiting manual payout")
 	// ErrTelegramDisabled means no Telegram fallback (or no webhook secret
 	// for its buttons) is configured.
@@ -98,17 +99,8 @@ func (s *Store) handToManualPayout(ctx context.Context, st *Settlement, reason s
 		return false, nil
 	}
 	// Remember where the alert landed so the first "Settlement completed"
-	// press can clear the button in every chat. Best-effort: a stale button
-	// is harmless (ManualSettle refuses it).
-	for _, m := range posted {
-		if _, err := s.pool.Exec(ctx,
-			`INSERT INTO settlement_telegram_messages (settlement_id, chat_id, message_id) VALUES ($1, $2, $3)
-			 ON CONFLICT DO NOTHING`,
-			st.ID, m.ChatID, m.MessageID,
-		); err != nil {
-			log.Printf("settlement: %s record telegram message: %v", st.ID, err)
-		}
-	}
+	// press can clear the button in every chat.
+	s.recordTelegramMessages(ctx, st.ID.String(), posted)
 
 	transitioned, err := s.transitionSettlementAndPublish(ctx, st, StatusSettling, StatusAwaitingManualPayout, "settlement.awaiting_manual_payout", func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE settlements SET ops_paged_at = now() WHERE id = $1`, st.ID)
@@ -126,33 +118,42 @@ func (s *Store) handToManualPayout(ctx context.Context, st *Settlement, reason s
 	return true, nil
 }
 
-// ManualSettle marks a settlement paid by hand: awaiting_manual_payout ->
-// settled. Records a 'manual' attempt (settledBy goes in its payload as the
-// audit trail), re-posts the settlement_payout ledger claim (the last
-// automatic attempt's claim was reversed when it failed), then settles the
-// session and releases the deposit reservation exactly like a provider
-// success webhook. CAS-guarded, so a second press is refused, not doubled.
+// ManualSettle marks a settlement paid by hand: awaiting_manual_payout or
+// awaiting_merchant_payment -> settled. Records a 'manual' (or 'merchant')
+// attempt (settledBy goes in its payload as the audit trail), re-posts the
+// settlement_payout ledger claim for a manual payout (the last automatic
+// attempt's claim was reversed when it failed; a merchant settlement never
+// touched the ledger, since the merchant paid), then settles the session
+// and releases the deposit reservation exactly like a provider success
+// webhook. CAS-guarded, so a second press is refused, not doubled.
 func (s *Store) ManualSettle(ctx context.Context, settlementID uuid.UUID, settledBy string) (*Settlement, error) {
 	st, err := s.GetSettlement(ctx, settlementID)
 	if err != nil {
 		return nil, err
 	}
-	if st.Status != StatusAwaitingManualPayout {
+	from := st.Status
+	if from != StatusAwaitingManualPayout && from != StatusAwaitingMerchantPayment {
 		return st, fmt.Errorf("%w (status: %s)", ErrNotAwaitingManualPayout, st.Status)
 	}
+	merchant := from == StatusAwaitingMerchantPayment
 
+	provider := ManualProviderName
 	idempotencyKey := fmt.Sprintf("settlement_payout:session_%s:manual", st.SessionID)
+	if merchant {
+		provider = MerchantProviderName
+		idempotencyKey = fmt.Sprintf("merchant_settlement:session_%s", st.SessionID)
+	}
 	auditPayload, err := json.Marshal(map[string]string{"settled_by": settledBy})
 	if err != nil {
 		return nil, err
 	}
 	attemptNumber := st.AttemptCount + 1
 
-	transitioned, err := s.transitionSettlementAndPublish(ctx, st, StatusAwaitingManualPayout, StatusSettled, "settlement.completed", func(tx pgx.Tx) error {
+	transitioned, err := s.transitionSettlementAndPublish(ctx, st, from, StatusSettled, "settlement.completed", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO settlement_attempts (settlement_id, attempt_number, provider_name, idempotency_key, status, provider_payload, resolved_at)
 			 VALUES ($1, $2, $3, $4, 'succeeded', $5, now())`,
-			st.ID, attemptNumber, ManualProviderName, idempotencyKey, auditPayload,
+			st.ID, attemptNumber, provider, idempotencyKey, auditPayload,
 		); err != nil {
 			return err
 		}
@@ -170,22 +171,24 @@ func (s *Store) ManualSettle(ctx context.Context, settlementID uuid.UUID, settle
 		return current, fmt.Errorf("%w (status: %s)", ErrNotAwaitingManualPayout, current.Status)
 	}
 
-	accounts, err := s.resolveAccounts(ctx, st.TenantID, st.CryptoAsset, st.FiatCurrency)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := s.ledger.Post(ctx, ledger.Transaction{
-		IdempotencyKey: idempotencyKey,
-		TxnType:        "settlement_payout",
-		ReferenceType:  "session",
-		ReferenceID:    st.SessionID,
-		CreatedBy:      "settlement:manual",
-		Entries: []ledger.Entry{
-			{AccountID: accounts.TenantPayable, Direction: ledger.Debit, Amount: st.TenantPayableAmount, AssetCode: st.FiatCurrency},
-			{AccountID: accounts.TreasuryFiatOperating, Direction: ledger.Credit, Amount: st.TenantPayableAmount, AssetCode: st.FiatCurrency},
-		},
-	}); err != nil && !errors.Is(err, ledger.ErrAlreadyPosted) {
-		return nil, fmt.Errorf("settlement: post manual settlement_payout: %w", err)
+	if !merchant {
+		accounts, err := s.resolveAccounts(ctx, st.TenantID, st.CryptoAsset, st.FiatCurrency)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.ledger.Post(ctx, ledger.Transaction{
+			IdempotencyKey: idempotencyKey,
+			TxnType:        "settlement_payout",
+			ReferenceType:  "session",
+			ReferenceID:    st.SessionID,
+			CreatedBy:      "settlement:manual",
+			Entries: []ledger.Entry{
+				{AccountID: accounts.TenantPayable, Direction: ledger.Debit, Amount: st.TenantPayableAmount, AssetCode: st.FiatCurrency},
+				{AccountID: accounts.TreasuryFiatOperating, Direction: ledger.Credit, Amount: st.TenantPayableAmount, AssetCode: st.FiatCurrency},
+			},
+		}); err != nil && !errors.Is(err, ledger.ErrAlreadyPosted) {
+			return nil, fmt.Errorf("settlement: post manual settlement_payout: %w", err)
+		}
 	}
 
 	if err := s.completeSessionSettlement(ctx, st); err != nil {
@@ -290,7 +293,7 @@ func (s *Store) HandleTelegramUpdate(ctx context.Context, secretToken string, bo
 		if st != nil {
 			status = string(st.Status)
 		}
-		answer(fmt.Sprintf("Not marked: this settlement is %s, not awaiting manual payout.", status), true)
+		answer(fmt.Sprintf("Not marked: this settlement is %s, not awaiting a manual or merchant payment.", status), true)
 		return nil
 	case err != nil:
 		answer("Could not mark the settlement completed — try again.", true)
@@ -335,9 +338,9 @@ func (s *Store) manualSettledBy(ctx context.Context, settlementID uuid.UUID) str
 	var by string
 	if err := s.pool.QueryRow(ctx,
 		`SELECT COALESCE(provider_payload->>'settled_by', '') FROM settlement_attempts
-		 WHERE settlement_id = $1 AND provider_name = $2 AND status = 'succeeded'
+		 WHERE settlement_id = $1 AND provider_name IN ($2, $3) AND status = 'succeeded'
 		 ORDER BY attempt_number DESC LIMIT 1`,
-		settlementID, ManualProviderName,
+		settlementID, ManualProviderName, MerchantProviderName,
 	).Scan(&by); err != nil {
 		return ""
 	}

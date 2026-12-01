@@ -36,6 +36,7 @@ type sessionResponse struct {
 	DepositReservationID *uuid.UUID                    `json:"deposit_reservation_id,omitempty"`
 	Description          string                        `json:"description,omitempty"`
 	PayoutAccountName    string                        `json:"payout_account_name,omitempty"`
+	CollectionMode       string                        `json:"collection_mode"`
 	CreatedAt            string                        `json:"created_at"`
 }
 
@@ -51,6 +52,7 @@ func toSessionResponse(s *session.Session) sessionResponse {
 		DepositReservationID: s.DepositReservationID,
 		Description:          s.Description,
 		PayoutAccountName:    s.PayoutAccountName,
+		CollectionMode:       s.CollectionMode,
 		CreatedAt:            s.CreatedAt.Format(http.TimeFormat),
 	}
 }
@@ -89,6 +91,12 @@ func (h *sessionHandlers) createSession(w http.ResponseWriter, r *http.Request) 
 	case errors.Is(err, session.ErrCorridorNotSupported), errors.Is(err, session.ErrNotEntitled), errors.Is(err, session.ErrInvalidDestination),
 		errors.Is(err, session.ErrInvalidDescription):
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	case errors.Is(err, session.ErrMerchantWalletNotConfigured):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error(), "code": "merchant_wallet_not_configured"})
+		return
+	case errors.Is(err, session.ErrDepositAddressInUse):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "deposit_address_in_use"})
 		return
 	case err != nil:
 		writeErr(w, http.StatusInternalServerError, err)

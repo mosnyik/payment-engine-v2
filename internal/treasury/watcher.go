@@ -85,12 +85,19 @@ type chainWatcherClient interface {
 	TipHeight(ctx context.Context) (int64, error)
 }
 
-// Watcher polls currently-open self-custody reservations for deposits —
-// on-demand, like v1 (only open reservations are polled, never a global
-// chain scan), not a global chain scan. Ticker-driven.
+// Watcher polls currently-open self-custody and tenant-provided
+// reservations for deposits — on-demand, like v1 (only addresses we've
+// issued are polled, never a global chain scan). Ticker-driven, and woken
+// immediately when a new address is issued (Wake, ListenForNewReservations).
+// Runs in its own process (cmd/watcher).
 type Watcher struct {
-	store            *Store
-	pollInterval     time.Duration
+	store        *Store
+	pollInterval time.Duration
+	// maxWatchAge: an address with no payment seen this long after it was
+	// issued is no longer polled (zero: no limit).
+	maxWatchAge time.Duration
+	// wake triggers an immediate poll (buffered 1: wakes coalesce).
+	wake             chan struct{}
 	clients          map[wallet.Chain]chainWatcherClient
 	minConfirmations map[wallet.Chain]int
 	// opsAlerter, when set, pages ops when a matched Bitcoin deposit is
@@ -133,24 +140,49 @@ func NewWatcher(store *Store, cfg WatcherConfig, chains map[wallet.Chain]ChainCo
 	return &Watcher{
 		store:            store,
 		pollInterval:     cfg.PollInterval,
+		maxWatchAge:      cfg.MaxWatchAge,
 		clients:          clients,
 		minConfirmations: minConfirmations,
+		wake:             make(chan struct{}, 1),
 	}
 }
 
-// Run polls on cfg.PollInterval until ctx is canceled. Intended to be
-// started as a background goroutine from cmd/server/main.go, the same way
-// rate.FetchJob.Run is.
+// Chains lists the chains this watcher has a client for (enabled in config).
+func (w *Watcher) Chains() []wallet.Chain {
+	out := make([]wallet.Chain, 0, len(w.clients))
+	for c := range w.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
+// Wake asks for a poll now instead of at the next tick — called when a new
+// address is issued. Never blocks; wakes that arrive during a poll coalesce
+// into one more poll.
+func (w *Watcher) Wake() {
+	if w.wake == nil {
+		return
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run polls once straight away, then every PollInterval and whenever Wake
+// is called, until ctx is canceled.
 func (w *Watcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
+	w.pollOnce(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.pollOnce(ctx)
+		case <-w.wake:
 		}
+		w.pollOnce(ctx)
 	}
 }
 
@@ -160,7 +192,7 @@ func (w *Watcher) Run(ctx context.Context) {
 // to the loop — matches rate's GetAllQuotes "a failing provider is
 // skipped, not fatal" precedent.
 func (w *Watcher) pollOnce(ctx context.Context) {
-	reservations, err := w.store.listOpenWatchableReservations(ctx)
+	reservations, err := w.store.listOpenWatchableReservations(ctx, w.maxWatchAge)
 	if err != nil {
 		log.Printf("treasury: watcher: list open reservations: %v", err)
 		return
@@ -360,12 +392,25 @@ func findTx(txs []ChainTransaction, txID string) (ChainTransaction, bool) {
 // it) and tenant-provided (we monitor it, we never sweep it — see
 // pollOnce's custody-type switch). Busha (partner_custodied) is excluded
 // — it's webhook-driven from Busha's side, never polled by us.
-func (s *Store) listOpenWatchableReservations(ctx context.Context) ([]AddressReservation, error) {
+//
+// Watching starts when the address is issued and stops once its deposit is
+// confirmed (a reservation only ever follows its one matched transaction),
+// or — when maxAge is set — once maxAge has passed with no payment seen at
+// all, so abandoned sessions don't poll explorers forever. A payment
+// already detected (or under replace-by-fee review) is followed to the end
+// however long it takes.
+func (s *Store) listOpenWatchableReservations(ctx context.Context, maxAge time.Duration) ([]AddressReservation, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		        address, address_tag, provider_reference, status, reserved_at, released_at, expected_amount
-		 FROM treasury_address_reservations
-		 WHERE status = 'reserved' AND custody_type IN ('self_custody', 'tenant_provided')`,
+		`SELECT r.id, r.tenant_id, r.corridor_id, r.provider_name, r.custody_type, r.crypto_asset, r.crypto_network,
+		        r.address, r.address_tag, r.provider_reference, r.status, r.reserved_at, r.released_at, r.expected_amount
+		 FROM treasury_address_reservations r
+		 WHERE r.status = 'reserved' AND r.custody_type IN ('self_custody', 'tenant_provided')
+		   AND NOT EXISTS (SELECT 1 FROM treasury_deposits d WHERE d.reservation_id = r.id AND d.status = 'confirmed')
+		   AND ($1::bigint = 0
+		        OR r.reserved_at > now() - make_interval(secs => $1::bigint)
+		        OR EXISTS (SELECT 1 FROM treasury_deposits d WHERE d.reservation_id = r.id AND d.status IN ('detected', 'replaced')))
+		 ORDER BY r.reserved_at`,
+		int64(maxAge/time.Second),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: list open watchable reservations: %w", err)

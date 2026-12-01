@@ -67,7 +67,21 @@ var (
 	// ErrInvalidDescription: the description is longer than
 	// MaxDescriptionLength characters.
 	ErrInvalidDescription = errors.New("session: description too long")
+	// ErrMerchantWalletNotConfigured: the tenant collects this asset into
+	// its own wallet (merchant mode) but has no usable wallet for the
+	// network. Wraps treasury.ErrMerchantWalletNotConfigured.
+	ErrMerchantWalletNotConfigured = errors.New("session: merchant wallet not configured")
+	// ErrDepositAddressInUse: a merchant wallet is reused across sessions,
+	// so only one session per wallet address can be waiting for a payment
+	// at a time (whatever the asset — an address has at most one open
+	// reservation) — otherwise two deposits can't be told apart.
+	ErrDepositAddressInUse = errors.New("session: deposit address in use by another open session")
 )
+
+// merchantOpenStatuses are the states in which a merchant session's
+// deposit is still unmatched or under review — the window in which a second
+// session on the same wallet would make deposits ambiguous.
+const merchantOpenStatuses = `('pending', 'deposit_detected', 'deposit_review')`
 
 // MaxDescriptionLength caps a session's free-text description (characters).
 const MaxDescriptionLength = 255
@@ -115,8 +129,12 @@ type Session struct {
 	// PayoutAccountName is the account name the bank returned for the
 	// payout destination at creation, "" when no live check ran.
 	PayoutAccountName string
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// CollectionMode is treasury.CollectionModeMerchant when the deposit
+	// address is the tenant's own wallet (settled by instruction to the
+	// merchant, never paid from our float), else CollectionModePlatform.
+	CollectionMode string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type Store struct {
@@ -159,7 +177,7 @@ func (s *Store) SetDestinationVerifier(v DestinationVerifier) {
 const sessionColumns = `id, tenant_id, corridor_id, status, fiat_currency, fiat_amount,
 	crypto_asset, crypto_network, compliance_case_id, rate_lock_id,
 	deposit_reservation_id, sla_breached_at, payout_destination, created_at, updated_at, deposit_instructions,
-	description, payout_account_name`
+	description, payout_account_name, collection_mode`
 
 func scanSession(row pgx.Row) (*Session, error) {
 	var sess Session
@@ -168,7 +186,7 @@ func scanSession(row pgx.Row) (*Session, error) {
 		&sess.ID, &sess.TenantID, &sess.CorridorID, &status, &sess.FiatCurrency, &sess.FiatAmount,
 		&sess.CryptoAsset, &sess.CryptoNetwork, &sess.ComplianceCaseID, &sess.RateLockID,
 		&sess.DepositReservationID, &sess.SLABreachedAt, &sess.PayoutDestination, &sess.CreatedAt, &sess.UpdatedAt, &sess.DepositInstructions,
-		&sess.Description, &sess.PayoutAccountName,
+		&sess.Description, &sess.PayoutAccountName, &sess.CollectionMode,
 	)
 	if err != nil {
 		return nil, err
@@ -227,6 +245,23 @@ func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAss
 		}
 		if err != nil {
 			return nil, fmt.Errorf("session: verify payout destination: %w", err)
+		}
+	}
+
+	// Merchant collection: refuse up front when there's no wallet to be paid
+	// into, or the wallet already has a session waiting for a payment.
+	if address, merchant, err := s.treasuryStore.MerchantDepositAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork); err != nil {
+		if errors.Is(err, treasury.ErrMerchantWalletNotConfigured) {
+			return nil, fmt.Errorf("%w: %v", ErrMerchantWalletNotConfigured, err)
+		}
+		return nil, fmt.Errorf("session: merchant collection: %w", err)
+	} else if merchant {
+		inUse, err := s.merchantAddressInUse(ctx, s.pool, address, uuid.Nil)
+		if err != nil {
+			return nil, err
+		}
+		if inUse {
+			return nil, ErrDepositAddressInUse
 		}
 	}
 
@@ -327,8 +362,23 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 	amount := lock.FiatToCrypto(current.FiatAmount).RoundUp(precision)
 	instructions, err := s.treasuryStore.GetDepositInstructions(ctx, tenantID, corr.ID, treasury.DepositRequest{Amount: amount})
+	if errors.Is(err, treasury.ErrMerchantWalletNotConfigured) {
+		return nil, fmt.Errorf("%w: %v", ErrMerchantWalletNotConfigured, err)
+	}
+	if errors.Is(err, treasury.ErrAddressInUse) {
+		// Lost the wallet to a concurrent request: this session can never
+		// get an address, so close it now rather than leave it screening.
+		if _, err := s.casTransition(ctx, id, from, StatusExpired, "expired"); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		return nil, ErrDepositAddressInUse
+	}
 	if err != nil {
 		return nil, fmt.Errorf("session: get deposit instructions: %w", err)
+	}
+	collectionMode := instructions.CollectionMode
+	if collectionMode == "" {
+		collectionMode = treasury.CollectionModePlatform
 	}
 	if instructions.Amount == "" {
 		instructions.Amount = amount.String()
@@ -347,11 +397,38 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 	defer tx.Rollback(ctx) // no-op once committed
 
+	if collectionMode == treasury.CollectionModeMerchant {
+		// Serialize sessions going pending on this wallet, then re-check
+		// under the lock: the check in CreateSession alone can't stop two
+		// concurrent requests both passing it.
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended('merchant-address:' || lower($1), 0))`,
+			instructions.Address,
+		); err != nil {
+			return nil, fmt.Errorf("session: lock merchant address: %w", err)
+		}
+		inUse, err := s.merchantAddressInUse(ctx, tx, instructions.Address, id)
+		if err != nil {
+			return nil, err
+		}
+		if inUse {
+			_ = tx.Rollback(ctx)
+			if err := s.treasuryStore.ReleaseReservation(ctx, instructions.ReservationID); err != nil {
+				return nil, fmt.Errorf("session: release unused reservation: %w", err)
+			}
+			if _, err := s.casTransition(ctx, id, from, StatusExpired, "expired"); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			return nil, ErrDepositAddressInUse
+		}
+	}
+
 	row := tx.QueryRow(ctx,
-		`UPDATE sessions SET status = 'pending', rate_lock_id = $2, deposit_reservation_id = $3, deposit_instructions = $5, updated_at = now()
+		`UPDATE sessions SET status = 'pending', rate_lock_id = $2, deposit_reservation_id = $3, deposit_instructions = $5,
+		   collection_mode = $6, updated_at = now()
 		 WHERE id = $1 AND status = $4
 		 RETURNING `+sessionColumns,
-		id, lock.ID, instructions.ReservationID, string(from), instructions,
+		id, lock.ID, instructions.ReservationID, string(from), instructions, collectionMode,
 	)
 	sess, err := scanSession(row)
 	if err != nil {
@@ -384,6 +461,26 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 		return nil, fmt.Errorf("session: commit pending transition: %w", err)
 	}
 	return sess, nil
+}
+
+// merchantAddressInUse reports whether another merchant session (not
+// exclude) is waiting for a payment to address.
+func (s *Store) merchantAddressInUse(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, address string, exclude uuid.UUID) (bool, error) {
+	var inUse bool
+	err := q.QueryRow(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM sessions s
+		   JOIN treasury_address_reservations r ON r.id = s.deposit_reservation_id
+		   WHERE s.collection_mode = 'merchant' AND lower(r.address) = lower($1)
+		     AND s.status IN `+merchantOpenStatuses+` AND s.id <> $2)`,
+		address, exclude,
+	).Scan(&inUse)
+	if err != nil {
+		return false, fmt.Errorf("session: check merchant address in use: %w", err)
+	}
+	return inUse, nil
 }
 
 // GetSession looks up a session by id.

@@ -9,7 +9,9 @@ import (
 	"html"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -171,26 +173,117 @@ func (t *telegramNotifier) broadcast(ctx context.Context, text string, keyboard 
 			continue
 		}
 		delivered++
-		var resp struct {
-			Result struct {
-				MessageID int64 `json:"message_id"`
-				Chat      struct {
-					ID int64 `json:"id"`
-				} `json:"chat"`
-			} `json:"result"`
-		}
-		if json.Unmarshal(body, &resp) == nil && resp.Result.MessageID != 0 {
-			chat := resp.Result.Chat.ID
-			if chat == 0 {
-				chat, _ = strconv.ParseInt(chatID, 10, 64)
-			}
-			posted = append(posted, postedMessage{ChatID: chat, MessageID: resp.Result.MessageID})
+		if m, ok := postedFrom(body, chatID); ok {
+			posted = append(posted, m)
 		}
 	}
 	if delivered == 0 {
 		return nil, errors.Join(errs...)
 	}
 	return posted, nil
+}
+
+// telegramFile is a photo or document to post (forwarded merchant
+// evidence).
+type telegramFile struct {
+	Data     []byte
+	Filename string
+	MimeType string
+}
+
+// broadcastFile posts a photo (kind "photo") or document (kind "document")
+// with an HTML caption to every configured chat — same "succeeds if any
+// chat received it" rule as broadcast.
+func (t *telegramNotifier) broadcastFile(ctx context.Context, kind string, file telegramFile, caption string, keyboard *telegramKeyboard) ([]postedMessage, error) {
+	method := "sendDocument"
+	if kind == "photo" {
+		method = "sendPhoto"
+	}
+	var errs []error
+	var posted []postedMessage
+	delivered := 0
+	for _, chatID := range t.chatIDs {
+		var buf bytes.Buffer
+		form := multipart.NewWriter(&buf)
+		_ = form.WriteField("chat_id", chatID)
+		_ = form.WriteField("caption", caption)
+		_ = form.WriteField("parse_mode", "HTML")
+		if keyboard != nil {
+			markup, _ := json.Marshal(keyboard)
+			_ = form.WriteField("reply_markup", string(markup))
+		}
+		header := textproto.MIMEHeader{}
+		header.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, kind, file.Filename))
+		header.Set("Content-Type", file.MimeType)
+		part, err := form.CreatePart(header)
+		if err == nil {
+			_, err = part.Write(file.Data)
+		}
+		if err == nil {
+			err = form.Close()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("telegram %s: build form: %w", method, err)
+		}
+
+		body, err := t.postForm(ctx, method, form.FormDataContentType(), buf.Bytes())
+		if err != nil {
+			log.Printf("settlement: telegram %s to chat %s: %v", method, chatID, err)
+			errs = append(errs, fmt.Errorf("chat %s: %w", chatID, err))
+			continue
+		}
+		delivered++
+		if m, ok := postedFrom(body, chatID); ok {
+			posted = append(posted, m)
+		}
+	}
+	if delivered == 0 {
+		return nil, errors.Join(errs...)
+	}
+	return posted, nil
+}
+
+func (t *telegramNotifier) postForm(ctx context.Context, method, contentType string, payload []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.cfg.APIURL+"/bot"+t.cfg.BotToken+"/"+method, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	client := &http.Client{Timeout: 60 * time.Second} // uploads take longer than plain messages
+	resp, err := client.Do(req)
+	if err != nil {
+		// The URL embeds the bot token — never let it reach a log line.
+		return nil, fmt.Errorf("telegram %s: request failed", method)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(body) > 512 {
+			body = body[:512]
+		}
+		return nil, fmt.Errorf("telegram %s: HTTP %d: %s", method, resp.StatusCode, body)
+	}
+	return body, nil
+}
+
+// postedFrom reads the message id out of a send* response.
+func postedFrom(body []byte, chatID string) (postedMessage, bool) {
+	var resp struct {
+		Result struct {
+			MessageID int64 `json:"message_id"`
+			Chat      struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.Result.MessageID == 0 {
+		return postedMessage{}, false
+	}
+	chat := resp.Result.Chat.ID
+	if chat == 0 {
+		chat, _ = strconv.ParseInt(chatID, 10, 64)
+	}
+	return postedMessage{ChatID: chat, MessageID: resp.Result.MessageID}, true
 }
 
 func (t *telegramNotifier) sendMessage(ctx context.Context, text string, keyboard *telegramKeyboard) error {

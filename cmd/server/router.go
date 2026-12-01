@@ -75,6 +75,7 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	bh := &adminBrowseHandlers{tenant: stores.tenant, corridor: stores.corridor, session: stores.session, admin: stores.admin, requestAudit: stores.audit}
 	sth := &settlementHandlers{settlement: stores.settlement}
 	th := &treasuryHandlers{treasury: stores.treasury}
+	mch := &merchantCollectionHandlers{treasury: stores.treasury}
 	nh := &notificationHandlers{notification: stores.notification}
 	lh := &ledgerHandlers{ledger: stores.ledger}
 	rh := &rateHandlers{rate: stores.rate, corridor: stores.corridor}
@@ -150,6 +151,12 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	// against the setWebhook secret_token plus the configured ops chat ID.
 	r.With(webhookLimit).Post("/webhooks/telegram", sth.handleTelegramWebhook)
 
+	// Merchants' WhatsApp replies to settlement instructions (forwarded to
+	// Telegram) — same unauthenticated tier, verified with Meta's
+	// X-Hub-Signature-256; the GET is Meta's one-time URL check.
+	r.With(webhookLimit).Get("/webhooks/whatsapp", sth.verifyWhatsAppWebhook)
+	r.With(webhookLimit).Post("/webhooks/whatsapp", sth.handleWhatsAppWebhook)
+
 	// Same unauthenticated, self-verified tier as the settlement webhook
 	// above — self-custody deposit detection already runs via watcher
 	// polling (treasury/watcher.go), so this is only Busha's partner-
@@ -198,6 +205,9 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Post("/sessions/{sessionID}/deposit-review", h.resolveDepositReview)
 		admin.Get("/settlements", sth.listSettlements)
 		admin.Post("/settlements/{settlementID}/retry", sth.retrySettlement)
+		admin.Post("/settlements/{settlementID}/complete", sth.completeSettlement)
+		admin.Get("/tenants/{tenantID}/merchant-collection", mch.get)
+		admin.Put("/tenants/{tenantID}/merchant-collection", mch.update)
 		admin.Post("/settlements/reversals/{reversalID}/resolve", sth.resolveReversal)
 		admin.Get("/notifications/deliveries", nh.listDeliveries)
 		admin.Post("/notifications/deliveries/{deliveryID}/retry", nh.retryDelivery)

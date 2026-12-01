@@ -268,6 +268,24 @@ type TelegramConfig struct {
 	APIURL        string
 }
 
+// WhatsAppConfig is Meta's WhatsApp Cloud API for merchant-collection
+// settlement: the instruction template out and merchants' replies in
+// (internal/settlement/whatsapp.go). Env names match v1's.
+type WhatsAppConfig struct {
+	SettlementEnabled   bool
+	PhoneNumberID       string
+	AccessToken         string
+	GraphVersion        string
+	BaseURL             string
+	TemplateName        string
+	TemplateLang        string
+	AppSecret           string
+	WebhookVerifyToken  string
+	ProfitAccountBank   string
+	ProfitAccountNumber string
+	ProfitAccountName   string
+}
+
 // SettlementConfig is settlement's operational tuning — see
 // internal/settlement and ARCHITECTURE.md §8. Hyparrow is the live NGN
 // payout partner, with the Telegram group as the manual fallback;
@@ -284,6 +302,7 @@ type SettlementConfig struct {
 	HydrogenPay SettlementProviderConfig
 	Hyparrow    HyparrowConfig
 	Telegram    TelegramConfig
+	WhatsApp    WhatsAppConfig
 
 	DispatchPollInterval     time.Duration // default 3s — settlement must be near-real-time
 	TimeoutCheckPollInterval time.Duration // default 60s
@@ -334,6 +353,10 @@ type ChainConfig struct {
 // WatcherConfig is the self-custody deposit watcher's operational tuning.
 type WatcherConfig struct {
 	PollInterval time.Duration // default 30s, matches v1's cadence
+	// MaxWatchAge (WATCHER_MAX_WATCH_AGE, default 24h): an address with no
+	// payment seen this long after it was issued stops being polled, so
+	// abandoned sessions don't spend explorer quota forever.
+	MaxWatchAge time.Duration
 }
 
 // SweepConfig is the stable-asset batch-sweep policy's tuning (volatile
@@ -490,6 +513,7 @@ func Load(source Source) (*Config, error) {
 		Tron:                      loadChainConfig(source, "TRON", 19),
 		Watcher: WatcherConfig{
 			PollInterval: durationOrDefault(source, "WATCHER_POLL_INTERVAL", 30*time.Second, &errs),
+			MaxWatchAge:  durationOrDefault(source, "WATCHER_MAX_WATCH_AGE", 24*time.Hour, &errs),
 		},
 		Sweep: SweepConfig{
 			StableBalanceThreshold: stringOrDefault(source, "SWEEP_STABLE_BALANCE_THRESHOLD", "1000"),
@@ -500,11 +524,11 @@ func Load(source Source) (*Config, error) {
 	}
 
 	settlement := SettlementConfig{
-		CNGN:                     loadSettlementProviderConfig(source, "CNGN_SETTLEMENT"),
-		Flutterwave:              loadSettlementProviderConfig(source, "FLUTTERWAVE_SETTLEMENT"),
-		Paystack:                 loadSettlementProviderConfig(source, "PAYSTACK_SETTLEMENT"),
-		Monnify:                  loadSettlementProviderConfig(source, "MONNIFY_SETTLEMENT"),
-		HydrogenPay:              loadSettlementProviderConfig(source, "HYDROGENPAY_SETTLEMENT"),
+		CNGN:        loadSettlementProviderConfig(source, "CNGN_SETTLEMENT"),
+		Flutterwave: loadSettlementProviderConfig(source, "FLUTTERWAVE_SETTLEMENT"),
+		Paystack:    loadSettlementProviderConfig(source, "PAYSTACK_SETTLEMENT"),
+		Monnify:     loadSettlementProviderConfig(source, "MONNIFY_SETTLEMENT"),
+		HydrogenPay: loadSettlementProviderConfig(source, "HYDROGENPAY_SETTLEMENT"),
 		Hyparrow: HyparrowConfig{
 			Enabled:          boolOrDefault(source, "HYPARROW_ENABLED", false),
 			BaseURL:          stringOrDefault(source, "HYPARROW_BASE_URL", "https://sandbox.hyparrow.cloud/api/v1"),
@@ -524,7 +548,21 @@ func Load(source Source) (*Config, error) {
 			WebhookSecret: stringOrDefault(source, "TELEGRAM_WEBHOOK_SECRET", ""),
 			APIURL:        stringOrDefault(source, "TELEGRAM_API_URL", "https://api.telegram.org"),
 		},
-		DispatchPollInterval:    durationOrDefault(source, "SETTLEMENT_DISPATCH_POLL_INTERVAL", 3*time.Second, &errs),
+		WhatsApp: WhatsAppConfig{
+			SettlementEnabled:   boolOrDefault(source, "WHATSAPP_SETTLEMENT_ENABLED", false),
+			PhoneNumberID:       stringOrDefault(source, "WHATSAPP_PHONE_NUMBER_ID", ""),
+			AccessToken:         stringOrDefault(source, "WHATSAPP_ACCESS_TOKEN", ""),
+			GraphVersion:        stringOrDefault(source, "WHATSAPP_GRAPH_VERSION", "v21.0"),
+			BaseURL:             stringOrDefault(source, "WHATSAPP_GRAPH_BASE_URL", "https://graph.facebook.com"),
+			TemplateName:        stringOrDefault(source, "WHATSAPP_SETTLEMENT_TEMPLATE_NAME", "merchant_settlement"),
+			TemplateLang:        stringOrDefault(source, "WHATSAPP_SETTLEMENT_TEMPLATE_LANG", "en"),
+			AppSecret:           stringOrDefault(source, "WHATSAPP_APP_SECRET", ""),
+			WebhookVerifyToken:  stringOrDefault(source, "WHATSAPP_WEBHOOK_VERIFY_TOKEN", ""),
+			ProfitAccountBank:   stringOrDefault(source, "PROFIT_ACCOUNT_BANK", ""),
+			ProfitAccountNumber: stringOrDefault(source, "PROFIT_ACCOUNT_NUMBER", ""),
+			ProfitAccountName:   stringOrDefault(source, "PROFIT_ACCOUNT_NAME", ""),
+		},
+		DispatchPollInterval:     durationOrDefault(source, "SETTLEMENT_DISPATCH_POLL_INTERVAL", 3*time.Second, &errs),
 		TimeoutCheckPollInterval: durationOrDefault(source, "SETTLEMENT_TIMEOUT_CHECK_POLL_INTERVAL", 60*time.Second, &errs),
 	}
 

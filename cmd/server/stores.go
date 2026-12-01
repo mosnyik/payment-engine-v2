@@ -153,6 +153,7 @@ func buildStores(ctx context.Context, cfg *config.Config, pool *db.Pool) (*appSt
 		HydrogenPay: settlement.SettlementProviderConfig(cfg.Settlement.HydrogenPay),
 		Hyparrow:    settlement.HyparrowConfig(cfg.Settlement.Hyparrow),
 		Telegram:    settlement.TelegramConfig(cfg.Settlement.Telegram),
+		WhatsApp:    settlement.WhatsAppConfig(cfg.Settlement.WhatsApp),
 		SandboxMode: cfg.SandboxMode,
 	})
 	settlementStore.SetEventBus(bus)
