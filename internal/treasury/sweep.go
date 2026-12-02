@@ -6,97 +6,240 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/big"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
 	"github.com/sirfi/payment-engine-v2/internal/treasury/wallet"
 )
 
-// isStableAsset classifies USDT variants as "stable" for sweep-batching
-// purposes — a v2-only refinement (see ARCHITECTURE.md §3), confirmed
-// absent from v1, which sweeps everything immediately with no batching.
-// Everything else on the launch list (BTC/ETH/BNB/TRX) is volatile and
-// sweeps immediately on confirmation.
+// The sweeper moves funds out of our HD deposit addresses: an address of a
+// tenant-supplied parent to that parent's main address, everything else to
+// the platform's (see hd_parent.go sweepDestination). It runs in the
+// deposit-watcher container (cmd/watcher, SWEEPER_ENABLED).
+//
+// Each sweep is a treasury_sweeps row that moves through
+//
+//	pending -> broadcast -> confirmed
+//	pending -> awaiting_gas -> broadcast -> confirmed   (token sweeps short of gas)
+//	any open state -> failed                             (retried, see below)
+//
+// and at most one sweep of a reservation is open at a time (a partial unique
+// index). The deposits a sweep covers are linked to it when it starts and
+// marked swept only once its transaction has confirmed on-chain; a failed
+// sweep unlinks them again so the next attempt picks them up.
+//
+// What a sweep sends is the address's on-chain balance of the asset, less
+// the network fee for native coins (v1's rule) — see sweep_chains.go.
+//
+// Volatile assets (BTC/ETH/BNB/TRX) sweep as soon as a deposit confirms (the
+// watcher wakes the sweeper); stable ones (USDT) are batched until the
+// address holds SWEEP_STABLE_BALANCE_THRESHOLD or its oldest unswept deposit
+// is SWEEP_STABLE_TIME_BACKSTOP old. A failed sweep is retried after
+// SWEEP_RETRY_DELAY, up to SWEEP_MAX_ATTEMPTS attempts; then ops are paged
+// and it is left alone. A gas-funding wallet too low to top an address up
+// pages ops but doesn't use up attempts — the sweep goes through once the
+// wallet is funded.
+
+// isStableAsset classifies USDT variants as "stable" for sweep batching.
 func isStableAsset(cryptoAsset string) bool {
 	return strings.HasPrefix(strings.ToUpper(cryptoAsset), "USDT")
 }
 
-// gasTopUpAmount is the native-asset balance a token-holding deposit
-// address is topped up to (from the gas-funding wallet — a separate HD
-// account, see wallet.Seed.DeriveGasFundingPrivateKey) before a token
-// sweep, if its balance is below this. A fixed target rather than a
-// precise gas estimate — simpler, and the small overpayment is immaterial
-// next to what's being swept.
-var gasTopUpAmount = map[wallet.Chain]decimal.Decimal{
-	wallet.Ethereum: decimal.NewFromFloat(0.005),
-	wallet.BSC:      decimal.NewFromFloat(0.01),
-	wallet.Tron:     decimal.NewFromInt(20),
+// nativeAsset is each chain's own coin.
+var nativeAsset = map[wallet.Chain]string{
+	wallet.Bitcoin:  "BTC",
+	wallet.Ethereum: "ETH",
+	wallet.BSC:      "BNB",
+	wallet.Tron:     "TRX",
 }
 
-// Sweeper executes sweeps: immediate for volatile assets (called inline
-// from the watcher on confirmation — see watcher.go), batched for stable
-// assets (via RunBatchSweep below). Signing uses the same wallet package
-// primitives already verified in wallet's own test suite (BTC via
-// txscript's real execution engine, EVM signatures via recovery-based
-// self-verification); this orchestration layer's live broadcast paths have
-// not been exercised against real funded addresses (see the plan's
-// verification notes) — building/signing logic is real, not stubbed.
+// sweepableAsset: the sweeper moves a chain's native coin and USDT (BTC has
+// no tokens); anything else at our addresses needs a person.
+func sweepableAsset(chain wallet.Chain, asset string) bool {
+	if strings.EqualFold(asset, nativeAsset[chain]) {
+		return true
+	}
+	return chain != wallet.Bitcoin && isStableAsset(asset)
+}
+
+const (
+	defaultSweepMaxAttempts = 5
+	defaultSweepRetryDelay  = 10 * time.Minute
+	// sweepDropAfter: a sent transaction the chain still doesn't know after
+	// this long is treated as dropped, and the sweep as failed.
+	sweepDropAfter = time.Hour
+	// sweepStaleAfter: a sweep still 'pending' (claimed, never recorded as
+	// sent) this long was interrupted — the process stopped mid-sweep. It's
+	// failed and retried; the retry is balance-based, so funds that did go
+	// out aren't sent twice.
+	sweepStaleAfter = 10 * time.Minute
+)
+
+// SweepAlert is a sweep problem ops have to act on.
+type SweepAlert struct {
+	Kind          SweepAlertKind
+	ReservationID uuid.UUID
+	Chain         string
+	CryptoAsset   string
+	Address       string
+	Destination   string
+	Attempt       int
+	MaxAttempts   int
+	Error         string
+}
+
+type SweepAlertKind string
+
+const (
+	// SweepAlertGaveUp: the last allowed attempt failed; nothing retries.
+	SweepAlertGaveUp SweepAlertKind = "gave_up"
+	// SweepAlertGasWalletLow: the gas-funding wallet can't top the address
+	// up; the sweep retries once the wallet is funded.
+	SweepAlertGasWalletLow SweepAlertKind = "gas_wallet_low"
+)
+
+// SweepAlerter pages ops (settlement's Telegram). Best-effort.
+type SweepAlerter interface {
+	AlertSweep(ctx context.Context, alert SweepAlert) error
+}
+
 type Sweeper struct {
 	store                  *Store
-	httpClient             *http.Client
 	stableBalanceThreshold decimal.Decimal
 	stableTimeBackstop     time.Duration
+	maxAttempts            int
+	retryDelay             time.Duration
 
-	blockstream *blockstreamClient
-	ethereum    *etherscanClient
-	bsc         *etherscanClient
-	tronRest    *tronGridWatcherClient
-	tronClient  *wallet.TronClient // gRPC — signing/broadcast only
+	chains  map[wallet.Chain]sweepChain
+	alerter SweepAlerter
+	wake    chan struct{}
 }
 
-// NewSweeper builds a Sweeper. tronClient must already be Connect()-ed if
-// Tron is enabled — main.go's responsibility, same as any other
-// long-lived connection this codebase manages explicitly.
+// NewSweeper builds a Sweeper for the enabled chains. tronClient (gRPC,
+// already Connect()-ed) signs and broadcasts Tron sweeps; without it Tron
+// sweeps fail with a configuration error.
 func NewSweeper(store *Store, cfg SweepConfig, chains map[wallet.Chain]ChainConfig, tronClient *wallet.TronClient, httpClient *http.Client) *Sweeper {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
 	s := &Sweeper{
 		store:                  store,
-		httpClient:             httpClient,
 		stableBalanceThreshold: cfg.StableBalanceThreshold,
 		stableTimeBackstop:     cfg.StableTimeBackstop,
-		tronClient:             tronClient,
+		maxAttempts:            cfg.MaxAttempts,
+		retryDelay:             cfg.RetryDelay,
+		chains:                 map[wallet.Chain]sweepChain{},
+		wake:                   make(chan struct{}, 1),
+	}
+	if s.maxAttempts <= 0 {
+		s.maxAttempts = defaultSweepMaxAttempts
+	}
+	if s.retryDelay <= 0 {
+		s.retryDelay = defaultSweepRetryDelay
 	}
 	if cc, ok := chains[wallet.Bitcoin]; ok && cc.Enabled {
-		s.blockstream = &blockstreamClient{apiURL: cc.APIURL, client: httpClient}
+		s.chains[wallet.Bitcoin] = &btcSweepChain{api: &blockstreamClient{apiURL: cc.APIURL, client: httpClient}, client: httpClient}
 	}
 	if cc, ok := chains[wallet.Ethereum]; ok && cc.Enabled {
-		s.ethereum = &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.Ethereum, client: httpClient}
+		s.chains[wallet.Ethereum] = &evmSweepChain{api: &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.Ethereum, client: httpClient}}
 	}
 	if cc, ok := chains[wallet.BSC]; ok && cc.Enabled {
-		s.bsc = &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.BSC, client: httpClient}
+		s.chains[wallet.BSC] = &evmSweepChain{api: &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.BSC, client: httpClient}}
 	}
 	if cc, ok := chains[wallet.Tron]; ok && cc.Enabled {
-		s.tronRest = &tronGridWatcherClient{apiURL: cc.APIURL, apiKey: cc.APIKey, client: httpClient}
+		tc := &tronSweepChain{api: &tronGridWatcherClient{apiURL: cc.APIURL, apiKey: cc.APIKey, client: httpClient}}
+		if tronClient != nil { // a nil *TronClient in the interface would not compare nil
+			tc.sender = tronClient
+		}
+		s.chains[wallet.Tron] = tc
 	}
 	return s
 }
 
-// sweepPendingSentinel signals ExecuteSweep sent a gas top-up and deferred
-// the actual token sweep to a later call — not a failure, just "not yet."
-var errSweepDeferredForGas = errors.New("treasury: gas top-up sent, sweep deferred to next cycle")
+// SetAlerter wires the ops page for sweeps that need a person.
+func (s *Sweeper) SetAlerter(a SweepAlerter) { s.alerter = a }
 
-// ExecuteSweep sweeps every confirmed, not-yet-swept deposit for
-// reservationID to its configured destination. Safe to call repeatedly —
-// getSweepableDeposits only ever returns unswept deposits, so a call with
-// nothing to do is a no-op, not an error.
+// Chains lists the chains this sweeper can sweep.
+func (s *Sweeper) Chains() []wallet.Chain {
+	var out []wallet.Chain
+	for _, c := range []wallet.Chain{wallet.Bitcoin, wallet.Ethereum, wallet.BSC, wallet.Tron} {
+		if s.chains[c] != nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Wake asks Run for a pass now (the watcher calls it when a deposit at one
+// of our addresses confirms). Never blocks.
+func (s *Sweeper) Wake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run sweeps until ctx is canceled: once at start, then every pollInterval
+// or when woken.
+func (s *Sweeper) Run(ctx context.Context, pollInterval time.Duration) {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		s.RunOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.wake:
+		}
+	}
+}
+
+// RunOnce is one pass: close interrupted sweeps, follow open ones to the
+// chain, then start sweeps for every address that is due one.
+func (s *Sweeper) RunOnce(ctx context.Context) {
+	if n, err := s.store.failStaleSweeps(ctx, sweepStaleAfter); err != nil {
+		log.Printf("treasury: sweeper: close interrupted sweeps: %v", err)
+	} else if n > 0 {
+		log.Printf("treasury: sweeper: closed %d interrupted sweep(s); they will be retried", n)
+	}
+
+	open, err := s.store.listOpenSweeps(ctx)
+	if err != nil {
+		log.Printf("treasury: sweeper: list open sweeps: %v", err)
+	}
+	for _, sw := range open {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.follow(ctx, sw); err != nil {
+			log.Printf("treasury: sweeper: sweep %s (reservation %s): %v", sw.ID, sw.ReservationID, err)
+		}
+	}
+
+	candidates, err := s.store.listSweepCandidates(ctx, s.stableBalanceThreshold, s.stableTimeBackstop, s.maxAttempts, s.retryDelay)
+	if err != nil {
+		log.Printf("treasury: sweeper: list candidates: %v", err)
+		return
+	}
+	for _, reservationID := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.ExecuteSweep(ctx, reservationID); err != nil {
+			log.Printf("treasury: sweeper: reservation %s: %v", reservationID, err)
+		}
+	}
+}
+
+// ExecuteSweep starts a sweep of reservationID's confirmed, unswept
+// deposits. A no-op when there's nothing to sweep, a sweep of it is already
+// open, or its attempts are used up.
 func (s *Sweeper) ExecuteSweep(ctx context.Context, reservationID uuid.UUID) error {
 	r, err := s.store.GetReservation(ctx, reservationID)
 	if err != nil {
@@ -108,7 +251,10 @@ func (s *Sweeper) ExecuteSweep(ctx context.Context, reservationID uuid.UUID) err
 	if s.store.seed == nil {
 		return ErrHDWalletNotInitialized
 	}
-	chain, _ := wallet.ChainForNetwork(r.CryptoNetwork)
+	chain, ok := wallet.ChainForNetwork(r.CryptoNetwork)
+	if !ok {
+		return fmt.Errorf("treasury: sweep: unknown network %q", r.CryptoNetwork)
+	}
 
 	deposits, total, err := s.store.getSweepableDeposits(ctx, reservationID)
 	if err != nil {
@@ -118,240 +264,146 @@ func (s *Sweeper) ExecuteSweep(ctx context.Context, reservationID uuid.UUID) err
 		return nil
 	}
 
-	// A tenant-supplied parent's addresses sweep to its main address; the
-	// rest to the platform's (see hd_parent.go).
-	destination, err := s.store.sweepDestination(ctx, chain, r.Address)
+	req, err := s.request(ctx, chain, r.Address, r.CryptoAsset)
 	if err != nil {
 		return err
 	}
-	priv, err := s.store.privateKeyForAddress(ctx, chain, r.Address)
-	if err != nil {
-		return fmt.Errorf("treasury: sweep: derive key: %w", err)
+	backend := s.chains[chain]
+	if backend == nil {
+		return fmt.Errorf("treasury: sweep: %s is not enabled", chain)
 	}
 
-	sweepID, err := s.store.persistSweep(ctx, reservationID, r.CryptoAsset, total, destination)
+	attempt, prevGasLow, err := s.store.sweepAttempt(ctx, reservationID)
 	if err != nil {
 		return err
 	}
-
-	var txHash string
-	switch chain {
-	case wallet.Bitcoin:
-		txHash, err = s.sweepBTC(ctx, priv, r.Address, destination)
-	case wallet.Ethereum:
-		txHash, err = s.sweepEVM(ctx, s.ethereum, wallet.Ethereum, priv, r.Address, r.CryptoAsset, total, destination)
-	case wallet.BSC:
-		txHash, err = s.sweepEVM(ctx, s.bsc, wallet.BSC, priv, r.Address, r.CryptoAsset, total, destination)
-	case wallet.Tron:
-		txHash, err = s.sweepTron(ctx, priv, r.Address, r.CryptoAsset, total, destination)
-	default:
-		err = fmt.Errorf("treasury: sweep: unsupported chain %q", chain)
+	if attempt > s.maxAttempts {
+		return nil // given up; ops were paged when the last attempt failed
 	}
 
-	if errors.Is(err, errSweepDeferredForGas) {
-		_ = s.store.updateSweepStatus(ctx, sweepID, "pending", "")
-		return nil // retried next cycle once the top-up has confirmed
+	sw, claimed, err := s.store.claimSweep(ctx, reservationID, chain, r.CryptoAsset, total, req.Destination, attempt)
+	if err != nil || !claimed {
+		return err // !claimed: another sweep of it is open
 	}
-	if err != nil {
-		_ = s.store.updateSweepStatus(ctx, sweepID, "failed", "")
-		return fmt.Errorf("treasury: sweep %s: %w", chain, err)
-	}
-
-	if err := s.store.updateSweepStatus(ctx, sweepID, "broadcast", txHash); err != nil {
-		return err
-	}
-	depositIDs := make([]uuid.UUID, len(deposits))
-	for i, d := range deposits {
-		depositIDs[i] = d.ID
-	}
-	return s.store.markDepositsSwept(ctx, depositIDs, sweepID)
+	return s.send(ctx, sw, backend, req, prevGasLow, false)
 }
 
-func (s *Sweeper) sweepBTC(ctx context.Context, priv *btcec.PrivateKey, address, destination string) (string, error) {
-	if s.blockstream == nil {
-		return "", fmt.Errorf("treasury: bitcoin watcher not configured")
-	}
-	utxos, err := s.blockstream.ListUTXOs(ctx, address)
+// request derives what a sweep of address needs: its key (re-derived, and
+// checked against the address — see privateKeyForAddress), the
+// destination, and the gas wallet's key.
+func (s *Sweeper) request(ctx context.Context, chain wallet.Chain, address, asset string) (sweepRequest, error) {
+	destination, err := s.store.sweepDestination(ctx, chain, address)
 	if err != nil {
-		return "", err
+		return sweepRequest{}, err
 	}
-	if len(utxos) == 0 {
-		return "", fmt.Errorf("treasury: no confirmed utxos at %s", address)
-	}
-	const flatFeeSats = 2000 // simplification — not a live fee-rate estimate
-	rawTxHex, _, err := wallet.BuildAndSignBTCSweep(priv, utxos, destination, flatFeeSats)
+	priv, err := s.store.privateKeyForAddress(ctx, chain, address)
 	if err != nil {
-		return "", err
+		return sweepRequest{}, fmt.Errorf("treasury: sweep: derive key: %w", err)
 	}
-	return wallet.BroadcastBTCTransaction(ctx, s.httpClient, s.blockstream.apiURL, rawTxHex)
+	req := sweepRequest{Key: priv, Address: address, Asset: asset, Destination: destination}
+	if chain != wallet.Bitcoin {
+		if req.GasKey, err = s.store.seed.DeriveGasFundingPrivateKey(chain); err != nil {
+			return sweepRequest{}, fmt.Errorf("treasury: sweep: derive gas key: %w", err)
+		}
+	}
+	return req, nil
 }
 
-func (s *Sweeper) sweepEVM(ctx context.Context, client *etherscanClient, chain wallet.Chain, priv *btcec.PrivateKey, address, cryptoAsset string, amount decimal.Decimal, destination string) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("treasury: %s watcher not configured", chain)
+// send runs the chain half and records the outcome. afterGas: a gas
+// top-up for this sweep has already confirmed, so asking for another one
+// is a failure rather than a loop.
+func (s *Sweeper) send(ctx context.Context, sw openSweep, backend sweepChain, req sweepRequest, prevGasLow, afterGas bool) error {
+	if !sweepableAsset(wallet.Chain(sw.Chain), req.Asset) {
+		// Never fall through to the native-coin path for a token we can't
+		// move (it would sweep the wrong asset); fail, and page ops once
+		// the attempts are used up.
+		return s.fail(ctx, sw, req.Address, fmt.Errorf("treasury: sweeping %s on %s is not supported", req.Asset, sw.Chain), prevGasLow)
 	}
+	out, err := backend.sweep(ctx, req)
+	if err == nil && out.GasTxHash != "" {
+		if afterGas {
+			err = errors.New("treasury: still short of gas after a confirmed top-up")
+		} else {
+			log.Printf("treasury: sweeper: %s %s topped up with gas (%s); sweep waits for it", sw.Chain, req.Address, out.GasTxHash)
+			return s.store.markSweepAwaitingGas(ctx, sw.ID, out.GasTxHash)
+		}
+	}
+	if err != nil {
+		return s.fail(ctx, sw, req.Address, err, prevGasLow)
+	}
+	log.Printf("treasury: sweeper: %s %s %s -> %s sent (%s)", sw.Chain, out.Amount, sw.CryptoAsset, req.Destination, out.TxHash)
+	return s.store.markSweepBroadcast(ctx, sw.ID, out.TxHash, out.Amount)
+}
 
-	if isStableAsset(cryptoAsset) {
-		balance, err := client.NativeBalance(ctx, address)
+// fail records a failed sweep (its deposits go back to unswept) and pages
+// ops when a person is needed.
+func (s *Sweeper) fail(ctx context.Context, sw openSweep, address string, cause error, prevGasLow bool) error {
+	gasLow := errors.Is(cause, errGasWalletLow)
+	if err := s.store.failSweep(ctx, sw.ID, cause.Error(), gasLow); err != nil {
+		return err
+	}
+	var kind SweepAlertKind
+	switch {
+	case gasLow && !prevGasLow:
+		kind = SweepAlertGasWalletLow
+	case !gasLow && sw.Attempt >= s.maxAttempts:
+		kind = SweepAlertGaveUp
+	}
+	if kind != "" && s.alerter != nil {
+		alert := SweepAlert{
+			Kind: kind, ReservationID: sw.ReservationID, Chain: sw.Chain, CryptoAsset: sw.CryptoAsset,
+			Address: address, Destination: sw.Destination, Attempt: sw.Attempt, MaxAttempts: s.maxAttempts, Error: cause.Error(),
+		}
+		if err := s.alerter.AlertSweep(ctx, alert); err != nil {
+			log.Printf("treasury: sweeper: alert ops about sweep %s: %v", sw.ID, err)
+		}
+	}
+	return fmt.Errorf("treasury: sweep %s (attempt %d/%d): %w", sw.Chain, sw.Attempt, s.maxAttempts, cause)
+}
+
+// follow checks an open sweep's transaction (or its gas top-up) on-chain.
+func (s *Sweeper) follow(ctx context.Context, sw openSweep) error {
+	chain := wallet.Chain(sw.Chain)
+	backend := s.chains[chain]
+	if backend == nil {
+		return fmt.Errorf("treasury: sweep: %s is not enabled", chain)
+	}
+	switch sw.Status {
+	case "broadcast":
+		state, err := backend.txState(ctx, sw.TxHash)
 		if err != nil {
-			return "", err
+			return err
 		}
-		if balance.LessThan(gasTopUpAmount[chain]) {
-			if err := s.topUpGasEVM(ctx, client, chain, address, gasTopUpAmount[chain].Sub(balance)); err != nil {
-				return "", fmt.Errorf("treasury: gas top-up: %w", err)
-			}
-			return "", errSweepDeferredForGas
+		switch {
+		case state == txConfirmed:
+			log.Printf("treasury: sweeper: %s sweep %s confirmed", chain, sw.TxHash)
+			return s.store.confirmSweep(ctx, sw.ID)
+		case state == txFailed:
+			return s.fail(ctx, sw, sw.Address, fmt.Errorf("treasury: sweep transaction %s failed on-chain", sw.TxHash), false)
+		case state == txNotFound && time.Since(sw.BroadcastAt) > sweepDropAfter:
+			return s.fail(ctx, sw, sw.Address, fmt.Errorf("treasury: sweep transaction %s not seen on-chain for %s; treated as dropped", sw.TxHash, sweepDropAfter), false)
 		}
-		return s.broadcastEVMTokenTransfer(ctx, client, chain, priv, destination, amount)
-	}
-
-	return s.broadcastEVMNativeTransfer(ctx, client, chain, priv, destination, amount)
-}
-
-func (s *Sweeper) topUpGasEVM(ctx context.Context, client *etherscanClient, chain wallet.Chain, toAddress string, amount decimal.Decimal) error {
-	gasKey, err := s.store.seed.DeriveGasFundingPrivateKey(chain)
-	if err != nil {
-		return err
-	}
-	_, err = s.broadcastEVMNativeTransfer(ctx, client, chain, gasKey, toAddress, amount)
-	return err
-}
-
-func (s *Sweeper) broadcastEVMNativeTransfer(ctx context.Context, client *etherscanClient, chain wallet.Chain, priv *btcec.PrivateKey, toAddress string, amount decimal.Decimal) (string, error) {
-	fromAddr, err := wallet.DeriveAddressFromKey(priv, chain)
-	if err != nil {
-		return "", err
-	}
-	nonce, err := client.NonceAt(ctx, fromAddr)
-	if err != nil {
-		return "", err
-	}
-	gasPrice, err := client.SuggestedGasPrice(ctx)
-	if err != nil {
-		return "", err
-	}
-	var to [20]byte
-	if err := hexAddressInto(toAddress, &to); err != nil {
-		return "", err
-	}
-	weiAmount := amount.Shift(18).BigInt()
-
-	rawTx, _, err := wallet.BuildAndSignEVMTx(priv, wallet.EVMTxParams{
-		ChainID:              uint64(etherscanChainID[chain]),
-		Nonce:                nonce,
-		MaxPriorityFeePerGas: gasPrice.BigInt(),
-		MaxFeePerGas:         gasPrice.BigInt(),
-		GasLimit:             21000,
-		To:                   to,
-		Value:                weiAmount,
-	})
-	if err != nil {
-		return "", err
-	}
-	return wallet.BroadcastEVMTransaction(ctx, s.httpClient, client.baseURL(), rawTx)
-}
-
-func (s *Sweeper) broadcastEVMTokenTransfer(ctx context.Context, client *etherscanClient, chain wallet.Chain, priv *btcec.PrivateKey, toAddress string, amount decimal.Decimal) (string, error) {
-	fromAddr, err := wallet.DeriveAddressFromKey(priv, chain)
-	if err != nil {
-		return "", err
-	}
-	nonce, err := client.NonceAt(ctx, fromAddr)
-	if err != nil {
-		return "", err
-	}
-	gasPrice, err := client.SuggestedGasPrice(ctx)
-	if err != nil {
-		return "", err
-	}
-	var to [20]byte
-	if err := hexAddressInto(toAddress, &to); err != nil {
-		return "", err
-	}
-	contract, ok := usdtContractAddress[chain]
-	if !ok {
-		return "", fmt.Errorf("treasury: no usdt contract configured for %s", chain)
-	}
-	var contractAddr [20]byte
-	if err := hexAddressInto(contract, &contractAddr); err != nil {
-		return "", err
-	}
-	tokenAmount := amount.Shift(6).BigInt() // USDT is 6 decimals on every launch chain
-
-	rawTx, _, err := wallet.BuildAndSignEVMTx(priv, wallet.EVMTxParams{
-		ChainID:              uint64(etherscanChainID[chain]),
-		Nonce:                nonce,
-		MaxPriorityFeePerGas: gasPrice.BigInt(),
-		MaxFeePerGas:         gasPrice.BigInt(),
-		GasLimit:             80000, // ERC20 transfer() headroom
-		To:                   contractAddr,
-		Value:                big.NewInt(0),
-		Data:                 wallet.BuildERC20TransferData(to, tokenAmount),
-	})
-	if err != nil {
-		return "", err
-	}
-	return wallet.BroadcastEVMTransaction(ctx, s.httpClient, client.baseURL(), rawTx)
-}
-
-func (s *Sweeper) sweepTron(ctx context.Context, priv *btcec.PrivateKey, address, cryptoAsset string, amount decimal.Decimal, destination string) (string, error) {
-	if s.tronClient == nil || s.tronRest == nil {
-		return "", fmt.Errorf("treasury: tron watcher/client not configured")
-	}
-
-	if isStableAsset(cryptoAsset) {
-		balance, err := s.tronRest.NativeBalance(ctx, address)
+		return nil
+	case "awaiting_gas":
+		state, err := backend.txState(ctx, sw.GasTxHash)
 		if err != nil {
-			return "", err
+			return err
 		}
-		if balance.LessThan(gasTopUpAmount[wallet.Tron]) {
-			gasKey, err := s.store.seed.DeriveGasFundingPrivateKey(wallet.Tron)
+		switch {
+		case state == txConfirmed:
+			req, err := s.request(ctx, chain, sw.Address, sw.CryptoAsset)
 			if err != nil {
-				return "", err
+				return s.fail(ctx, sw, sw.Address, err, false)
 			}
-			topUp := gasTopUpAmount[wallet.Tron].Sub(balance)
-			if _, err := s.tronClient.SweepTRX(ctx, gasKey, address, topUp.Shift(6).IntPart()); err != nil {
-				return "", fmt.Errorf("treasury: gas top-up: %w", err)
-			}
-			return "", errSweepDeferredForGas
+			return s.send(ctx, sw, backend, req, false, true)
+		case state == txFailed:
+			return s.fail(ctx, sw, sw.Address, fmt.Errorf("treasury: gas top-up %s failed on-chain", sw.GasTxHash), false)
+		case state == txNotFound && time.Since(sw.UpdatedAt) > sweepDropAfter:
+			return s.fail(ctx, sw, sw.Address, fmt.Errorf("treasury: gas top-up %s not seen on-chain for %s; treated as dropped", sw.GasTxHash, sweepDropAfter), false)
 		}
-		contract := usdtContractAddress[wallet.Tron]
-		const feeLimitSun = 100_000_000 // 100 TRX — plain-fee fallback, see TronClient's doc comment
-		return s.tronClient.SweepTRC20(ctx, priv, destination, contract, amount.Shift(6).BigInt(), feeLimitSun)
+		return nil
 	}
-
-	return s.tronClient.SweepTRX(ctx, priv, destination, amount.Shift(6).IntPart())
-}
-
-// RunBatchSweep polls on pollInterval until ctx is canceled, sweeping every
-// self-custody reservation holding a stable-asset balance that has
-// crossed the configured threshold or time backstop. Volatile assets never
-// go through here — they sweep immediately, triggered inline from the
-// watcher (see watcher.go) as soon as a deposit confirms.
-func (s *Sweeper) RunBatchSweep(ctx context.Context, pollInterval time.Duration) {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.batchSweepOnce(ctx)
-		}
-	}
-}
-
-func (s *Sweeper) batchSweepOnce(ctx context.Context) {
-	candidates, err := s.store.listStableSweepCandidates(ctx, s.stableBalanceThreshold, s.stableTimeBackstop)
-	if err != nil {
-		log.Printf("treasury: batch sweep: list candidates: %v", err)
-		return
-	}
-	for _, reservationID := range candidates {
-		if err := s.ExecuteSweep(ctx, reservationID); err != nil {
-			log.Printf("treasury: batch sweep: reservation %s: %v", reservationID, err)
-		}
-	}
+	return nil
 }
 
 // --- Store-level bookkeeping ---
@@ -360,10 +412,28 @@ type sweepableDeposit struct {
 	ID uuid.UUID
 }
 
+// openSweep is a treasury_sweeps row still in flight.
+type openSweep struct {
+	ID            uuid.UUID
+	ReservationID uuid.UUID
+	Chain         string
+	CryptoAsset   string
+	Address       string
+	Destination   string
+	Status        string
+	TxHash        string
+	GasTxHash     string
+	Attempt       int
+	BroadcastAt   time.Time
+	UpdatedAt     time.Time
+}
+
+// getSweepableDeposits returns reservationID's confirmed deposits that are
+// neither swept nor part of an open sweep.
 func (s *Store) getSweepableDeposits(ctx context.Context, reservationID uuid.UUID) ([]sweepableDeposit, decimal.Decimal, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT id, amount FROM treasury_deposits
-		 WHERE reservation_id = $1 AND status = 'confirmed' AND swept_at IS NULL`,
+		 WHERE reservation_id = $1 AND status = 'confirmed' AND swept_at IS NULL AND sweep_id IS NULL`,
 		reservationID,
 	)
 	if err != nil {
@@ -388,77 +458,233 @@ func (s *Store) getSweepableDeposits(ctx context.Context, reservationID uuid.UUI
 	return deposits, total, nil
 }
 
-func (s *Store) markDepositsSwept(ctx context.Context, depositIDs []uuid.UUID, sweepID uuid.UUID) error {
+// sweepAttempt returns the attempt number the next sweep of reservationID
+// would be — failures since its last confirmed sweep, plus one; failures
+// for want of gas-wallet funds don't count — and whether its latest sweep
+// failed for want of gas-wallet funds (so that page isn't repeated).
+func (s *Store) sweepAttempt(ctx context.Context, reservationID uuid.UUID) (int, bool, error) {
+	var failures int
+	var lastGasLow bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT
+		   (SELECT count(*) FROM treasury_sweeps f
+		     WHERE f.reservation_id = $1 AND f.status = 'failed' AND NOT f.gas_wallet_low
+		       AND f.created_at > COALESCE((SELECT max(c.created_at) FROM treasury_sweeps c
+		                                     WHERE c.reservation_id = $1 AND c.status = 'confirmed'), '-infinity')),
+		   COALESCE((SELECT l.gas_wallet_low FROM treasury_sweeps l
+		              WHERE l.reservation_id = $1 ORDER BY l.created_at DESC, l.id DESC LIMIT 1), false)`,
+		reservationID,
+	).Scan(&failures, &lastGasLow)
+	if err != nil {
+		return 0, false, fmt.Errorf("treasury: count sweep attempts: %w", err)
+	}
+	return failures + 1, lastGasLow, nil
+}
+
+// claimSweep opens a sweep of reservationID and links its sweepable
+// deposits to it, atomically. claimed is false when another sweep of it is
+// already open (the one-open-sweep index).
+func (s *Store) claimSweep(ctx context.Context, reservationID uuid.UUID, chain wallet.Chain, cryptoAsset string, amount decimal.Decimal, destination string, attempt int) (openSweep, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return openSweep{}, false, fmt.Errorf("treasury: claim sweep: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	sw := openSweep{ReservationID: reservationID, Chain: string(chain), CryptoAsset: cryptoAsset, Destination: destination, Status: "pending", Attempt: attempt}
+	err = tx.QueryRow(ctx,
+		`INSERT INTO treasury_sweeps (reservation_id, chain, crypto_asset, amount, destination_address, status, attempt)
+		 VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+		 ON CONFLICT (reservation_id) WHERE status IN ('pending', 'awaiting_gas', 'broadcast') DO NOTHING
+		 RETURNING id`,
+		reservationID, string(chain), cryptoAsset, amount, destination, attempt,
+	).Scan(&sw.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return openSweep{}, false, nil
+	}
+	if err != nil {
+		return openSweep{}, false, fmt.Errorf("treasury: claim sweep: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE treasury_deposits SET sweep_id = $2, updated_at = now()
+		 WHERE reservation_id = $1 AND status = 'confirmed' AND swept_at IS NULL AND sweep_id IS NULL`,
+		reservationID, sw.ID,
+	); err != nil {
+		return openSweep{}, false, fmt.Errorf("treasury: link deposits to sweep: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return openSweep{}, false, fmt.Errorf("treasury: claim sweep: %w", err)
+	}
+	return sw, true, nil
+}
+
+func (s *Store) markSweepBroadcast(ctx context.Context, sweepID uuid.UUID, txHash string, amount decimal.Decimal) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE treasury_deposits SET swept_at = now(), updated_at = now() WHERE id = ANY($1)`,
-		depositIDs,
+		`UPDATE treasury_sweeps SET status = 'broadcast', tx_hash = $2, amount = $3, broadcast_at = now(), error = NULL, updated_at = now()
+		 WHERE id = $1`,
+		sweepID, txHash, amount,
 	)
 	if err != nil {
+		return fmt.Errorf("treasury: record sweep broadcast: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) markSweepAwaitingGas(ctx context.Context, sweepID uuid.UUID, gasTxHash string) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE treasury_sweeps SET status = 'awaiting_gas', gas_tx_hash = $2, updated_at = now() WHERE id = $1`,
+		sweepID, gasTxHash,
+	)
+	if err != nil {
+		return fmt.Errorf("treasury: record sweep gas top-up: %w", err)
+	}
+	return nil
+}
+
+// confirmSweep closes a sweep whose transaction confirmed and marks its
+// deposits swept.
+func (s *Store) confirmSweep(ctx context.Context, sweepID uuid.UUID) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("treasury: confirm sweep: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx,
+		`UPDATE treasury_sweeps SET status = 'confirmed', confirmed_at = now(), updated_at = now()
+		 WHERE id = $1 AND status = 'broadcast'`,
+		sweepID,
+	)
+	if err != nil {
+		return fmt.Errorf("treasury: confirm sweep: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE treasury_deposits SET swept_at = now(), updated_at = now() WHERE sweep_id = $1 AND swept_at IS NULL`,
+		sweepID,
+	); err != nil {
 		return fmt.Errorf("treasury: mark deposits swept: %w", err)
 	}
-	_ = sweepID
-	return nil
+	return tx.Commit(ctx)
 }
 
-func (s *Store) persistSweep(ctx context.Context, reservationID uuid.UUID, cryptoAsset string, amount decimal.Decimal, destination string) (uuid.UUID, error) {
-	var id uuid.UUID
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO treasury_sweeps (reservation_id, crypto_asset, amount, destination_address, status)
-		 VALUES ($1, $2, $3, $4, 'pending')
-		 RETURNING id`,
-		reservationID, cryptoAsset, amount, destination,
-	).Scan(&id)
+// failSweep closes an open sweep as failed and returns its deposits to
+// unswept, for the next attempt.
+func (s *Store) failSweep(ctx context.Context, sweepID uuid.UUID, reason string, gasWalletLow bool) error {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("treasury: persist sweep: %w", err)
+		return fmt.Errorf("treasury: fail sweep: %w", err)
 	}
-	return id, nil
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`UPDATE treasury_sweeps SET status = 'failed', error = $2, gas_wallet_low = $3, updated_at = now()
+		 WHERE id = $1 AND status IN ('pending', 'awaiting_gas', 'broadcast')`,
+		sweepID, reason, gasWalletLow,
+	); err != nil {
+		return fmt.Errorf("treasury: fail sweep: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE treasury_deposits SET sweep_id = NULL, updated_at = now() WHERE sweep_id = $1 AND swept_at IS NULL`,
+		sweepID,
+	); err != nil {
+		return fmt.Errorf("treasury: unlink deposits from failed sweep: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
-func (s *Store) updateSweepStatus(ctx context.Context, sweepID uuid.UUID, status, txHash string) error {
-	_, err := s.pool.Exec(ctx,
-		`UPDATE treasury_sweeps SET status = $2, tx_hash = NULLIF($3, ''), updated_at = now() WHERE id = $1`,
-		sweepID, status, txHash,
-	)
-	if err != nil {
-		return fmt.Errorf("treasury: update sweep status: %w", err)
-	}
-	return nil
-}
-
-// listStableSweepCandidates returns self-custody reservations whose
-// unswept confirmed stable-asset balance has crossed balanceThreshold or
-// whose oldest unswept confirmed deposit is older than timeBackstop.
-func (s *Store) listStableSweepCandidates(ctx context.Context, balanceThreshold decimal.Decimal, timeBackstop time.Duration) ([]uuid.UUID, error) {
+// failStaleSweeps fails sweeps left 'pending' longer than after.
+func (s *Store) failStaleSweeps(ctx context.Context, after time.Duration) (int, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT r.id, SUM(d.amount) AS total, MIN(d.confirmed_at) AS oldest
-		 FROM treasury_deposits d
-		 JOIN treasury_address_reservations r ON r.id = d.reservation_id
-		 WHERE d.status = 'confirmed' AND d.swept_at IS NULL
-		   AND r.custody_type = 'self_custody'
-		   AND d.crypto_asset ILIKE 'USDT%'
-		 GROUP BY r.id
-		 HAVING SUM(d.amount) >= $1 OR MIN(d.confirmed_at) <= $2`,
-		balanceThreshold, time.Now().Add(-timeBackstop),
+		`SELECT id FROM treasury_sweeps WHERE status = 'pending' AND updated_at < $1`,
+		time.Now().Add(-after),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("treasury: list stable sweep candidates: %w", err)
+		return 0, fmt.Errorf("treasury: list stale sweeps: %w", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return 0, fmt.Errorf("treasury: list stale sweeps: %w", err)
+	}
+	for _, id := range ids {
+		if err := s.failSweep(ctx, id, "interrupted before the transaction was recorded as sent", false); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
+}
+
+func (s *Store) listOpenSweeps(ctx context.Context) ([]openSweep, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT s.id, s.reservation_id, COALESCE(s.chain, ''), s.crypto_asset, r.address, s.destination_address, s.status,
+		        COALESCE(s.tx_hash, ''), COALESCE(s.gas_tx_hash, ''), s.attempt,
+		        COALESCE(s.broadcast_at, s.updated_at), s.updated_at, r.crypto_network
+		 FROM treasury_sweeps s
+		 JOIN treasury_address_reservations r ON r.id = s.reservation_id
+		 WHERE s.status IN ('awaiting_gas', 'broadcast')
+		 ORDER BY s.created_at`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: list open sweeps: %w", err)
 	}
 	defer rows.Close()
-
-	var out []uuid.UUID
+	var out []openSweep
 	for rows.Next() {
-		var id uuid.UUID
-		var total decimal.Decimal
-		var oldest *time.Time
-		if err := rows.Scan(&id, &total, &oldest); err != nil {
-			return nil, fmt.Errorf("treasury: scan sweep candidate: %w", err)
+		var sw openSweep
+		var network string
+		if err := rows.Scan(&sw.ID, &sw.ReservationID, &sw.Chain, &sw.CryptoAsset, &sw.Address, &sw.Destination, &sw.Status,
+			&sw.TxHash, &sw.GasTxHash, &sw.Attempt, &sw.BroadcastAt, &sw.UpdatedAt, &network); err != nil {
+			return nil, fmt.Errorf("treasury: scan open sweep: %w", err)
 		}
-		out = append(out, id)
+		if sw.Chain == "" { // a sweep from before migration 000047
+			chain, _ := wallet.ChainForNetwork(network)
+			sw.Chain = string(chain)
+		}
+		out = append(out, sw)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("treasury: list stable sweep candidates: %w", err)
+	return out, rows.Err()
+}
+
+// listSweepCandidates returns self-custody reservations due a sweep: with
+// confirmed deposits not swept or being swept, no sweep open, no failure in
+// the last retryDelay, and attempts left. Volatile assets are due at once;
+// stable ones once the unswept total reaches balanceThreshold or the oldest
+// unswept deposit is timeBackstop old.
+func (s *Store) listSweepCandidates(ctx context.Context, balanceThreshold decimal.Decimal, timeBackstop time.Duration, maxAttempts int, retryDelay time.Duration) ([]uuid.UUID, error) {
+	rows, err := s.pool.Query(ctx,
+		`WITH unswept AS (
+		   SELECT d.reservation_id,
+		          bool_or(d.crypto_asset ILIKE 'USDT%') AS stable,
+		          SUM(d.amount) AS total,
+		          MIN(d.confirmed_at) AS oldest
+		   FROM treasury_deposits d
+		   JOIN treasury_address_reservations r ON r.id = d.reservation_id
+		   WHERE d.status = 'confirmed' AND d.swept_at IS NULL AND d.sweep_id IS NULL
+		     AND r.custody_type = 'self_custody'
+		   GROUP BY d.reservation_id
+		 )
+		 SELECT u.reservation_id
+		 FROM unswept u
+		 WHERE (NOT u.stable OR u.total >= $1 OR u.oldest <= $2)
+		   AND NOT EXISTS (SELECT 1 FROM treasury_sweeps o
+		                    WHERE o.reservation_id = u.reservation_id AND o.status IN ('pending', 'awaiting_gas', 'broadcast'))
+		   AND NOT EXISTS (SELECT 1 FROM treasury_sweeps f
+		                    WHERE f.reservation_id = u.reservation_id AND f.status = 'failed' AND f.updated_at > $3)
+		   AND (SELECT count(*) FROM treasury_sweeps f
+		         WHERE f.reservation_id = u.reservation_id AND f.status = 'failed' AND NOT f.gas_wallet_low
+		           AND f.created_at > COALESCE((SELECT max(c.created_at) FROM treasury_sweeps c
+		                                         WHERE c.reservation_id = u.reservation_id AND c.status = 'confirmed'), '-infinity')) < $4
+		 ORDER BY u.oldest`,
+		balanceThreshold, time.Now().Add(-timeBackstop), time.Now().Add(-retryDelay), maxAttempts,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: list sweep candidates: %w", err)
 	}
-	return out, nil
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return nil, fmt.Errorf("treasury: list sweep candidates: %w", err)
+	}
+	return ids, nil
 }
 
 // hexAddressInto decodes a "0x"-prefixed 20-byte hex address into dst —

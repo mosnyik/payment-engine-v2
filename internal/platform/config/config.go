@@ -365,6 +365,23 @@ type WatcherConfig struct {
 // volatile/stable split has no v1 equivalent (confirmed absent there); the
 // defaults below are this system's own choice, not ported.
 type SweepConfig struct {
+	// Enabled (SWEEPER_ENABLED, default false) runs the sweeper in the
+	// deposit-watcher container (cmd/watcher).
+	Enabled bool
+	// PollInterval (SWEEP_POLL_INTERVAL, default 1m): how often it looks for
+	// due sweeps and follows sent ones; a confirmed deposit also wakes it.
+	PollInterval time.Duration
+	// MaxAttempts (SWEEP_MAX_ATTEMPTS, default 5): attempts before a failing
+	// sweep is left for ops (paged on Telegram).
+	MaxAttempts int
+	// RetryDelay (SWEEP_RETRY_DELAY, default 10m): wait after a failure.
+	RetryDelay time.Duration
+	// TronGRPCEndpoint (TRON_GRPC_ENDPOINT, e.g. grpc.trongrid.io:50051)
+	// signs and broadcasts Tron sweeps. Reads still go through TRON_API_URL.
+	TronGRPCEndpoint string
+	// TronGRPCTLS (TRON_GRPC_TLS, default false): TronGrid's public gRPC
+	// port is plaintext; set for a provider that serves gRPC over TLS.
+	TronGRPCTLS bool
 	// StableBalanceThreshold is a decimal string (parsed by
 	// internal/treasury, not here, to keep this package free of the
 	// decimal dependency) — once a stable-asset address's confirmed,
@@ -522,6 +539,12 @@ func Load(source Source) (*Config, error) {
 			MaxWatchAge:  durationOrDefault(source, "WATCHER_MAX_WATCH_AGE", 24*time.Hour, &errs),
 		},
 		Sweep: SweepConfig{
+			Enabled:                boolOrDefault(source, "SWEEPER_ENABLED", false),
+			PollInterval:           durationOrDefault(source, "SWEEP_POLL_INTERVAL", time.Minute, &errs),
+			MaxAttempts:            intOrDefault(source, "SWEEP_MAX_ATTEMPTS", 5, &errs),
+			RetryDelay:             durationOrDefault(source, "SWEEP_RETRY_DELAY", 10*time.Minute, &errs),
+			TronGRPCEndpoint:       strings.TrimSpace(stringOrDefault(source, "TRON_GRPC_ENDPOINT", "")),
+			TronGRPCTLS:            boolOrDefault(source, "TRON_GRPC_TLS", false),
 			StableBalanceThreshold: stringOrDefault(source, "SWEEP_STABLE_BALANCE_THRESHOLD", "1000"),
 			StableTimeBackstop:     durationOrDefault(source, "SWEEP_STABLE_TIME_BACKSTOP", 6*time.Hour, &errs),
 		},

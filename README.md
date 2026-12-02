@@ -48,6 +48,7 @@ docker compose up
   ```
 - The rate fetcher (`ratefetcher`) is fully independent — it never needs the server running, only Postgres.
 - The deposit watcher (`deposit-watcher`, `cmd/watcher`) polls the chains for payments to the addresses the server issues. It restarts on its own, starts watching an address the moment it's issued (Postgres LISTEN/NOTIFY), and stops once the deposit is confirmed or the address has gone unpaid for `WATCHER_MAX_WATCH_AGE`. Enable the chains in `.env` (`BITCOIN_ENABLED`, `ETHEREUM_ENABLED`, `BSC_ENABLED`, `TRON_ENABLED` and their `*_API_URL`/`*_API_KEY`).
+- With `SWEEPER_ENABLED=true` the same container runs the sweeper, which moves confirmed deposits out of our HD addresses (to a tenant-supplied parent's main address, otherwise to the platform's — `GET /v2/admin/hd-wallet`). A sweep sends the on-chain balance less the network fee; deposits count as swept only once the sweep confirms; an address isn't reused while it holds unswept money; failed sweeps are retried (`SWEEP_MAX_ATTEMPTS`, `SWEEP_RETRY_DELAY`) and then paged to Telegram. USDT sweeps are topped up with gas from the platform gas wallet first — keep it funded. Tron sweeps need `TRON_GRPC_ENDPOINT`.
 
 ### Sandbox environment
 

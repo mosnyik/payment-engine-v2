@@ -147,6 +147,10 @@ type WatcherConfig struct {
 type SweepConfig struct {
 	StableBalanceThreshold decimal.Decimal
 	StableTimeBackstop     time.Duration
+	// MaxAttempts caps how often a failed sweep is retried before ops are
+	// paged (default 5); RetryDelay is the wait after a failure (default 10m).
+	MaxAttempts int
+	RetryDelay  time.Duration
 }
 
 type Store struct {

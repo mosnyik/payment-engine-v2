@@ -103,16 +103,14 @@ type Watcher struct {
 	// opsAlerter, when set, pages ops when a matched Bitcoin deposit is
 	// replaced by fee (rbf_review.go). Optional, best-effort.
 	opsAlerter OpsAlerter
-	// sweeper is optional — when set, a volatile-asset deposit triggers an
-	// immediate sweep as soon as it's confirmed (see pollOnce). Stable
-	// assets never sweep from here; they're picked up by
-	// Sweeper.RunBatchSweep on its own schedule.
+	// sweeper is optional — when set, a confirmed deposit at one of our
+	// addresses wakes it (see recordDeposit), so volatile assets sweep
+	// right away instead of on the sweeper's next tick.
 	sweeper *Sweeper
 }
 
-// SetSweeper wires immediate-sweep-on-confirmation for volatile assets.
-// Optional — a Watcher with no Sweeper set just tracks deposit state and
-// never sweeps, same as before this existed.
+// SetSweeper wires the wake-on-confirmation. Optional — without it the
+// sweeper (if running) still finds the deposit on its next tick.
 func (w *Watcher) SetSweeper(s *Sweeper) {
 	w.sweeper = s
 }
@@ -357,13 +355,11 @@ func (w *Watcher) recordDeposit(ctx context.Context, chain wallet.Chain, tip int
 
 	switch r.CustodyType {
 	case CustodyTypeSelf:
-		// Sweeping calls wallet.DerivePrivateKey — only ever safe for a
-		// self-custody reservation, never tenant-provided (we hold no key
-		// for those).
-		if status == "confirmed" && w.sweeper != nil && !isStableAsset(tx.CryptoAsset) {
-			if err := w.sweeper.ExecuteSweep(ctx, r.ID); err != nil {
-				log.Printf("treasury: watcher: immediate sweep for reservation %s: %v", r.ID, err)
-			}
+		// Our own address: wake the sweeper, which decides whether this
+		// one is due (volatile assets at once, stable ones batched) — never
+		// for tenant-provided wallets, we hold no key for those.
+		if status == "confirmed" && w.sweeper != nil {
+			w.sweeper.Wake()
 		}
 	case CustodyTypeTenantProvided:
 		// No sweep, ever — monitoring + webhook confirmation only (the

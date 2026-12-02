@@ -219,6 +219,17 @@ func (s *Store) findFreeDerivedAddress(ctx context.Context, tenantID uuid.UUID, 
 		   ON r.address = da.address AND r.status = 'reserved'
 		 WHERE da.chain = $1 AND da.tenant_id = $2 AND r.id IS NULL
 		   AND (($3 AND da.parent_id = $4) OR (NOT $3 AND da.parent_id IS NULL))
+		   -- Not while it still holds a previous session's money: unswept
+		   -- deposits, or a sweep in flight. A sweep takes the address's
+		   -- whole balance, so reusing it earlier would mix two sessions.
+		   AND NOT EXISTS (
+		     SELECT 1 FROM treasury_address_reservations pr
+		     JOIN treasury_deposits d ON d.reservation_id = pr.id
+		     WHERE pr.address = da.address AND d.status = 'confirmed' AND d.swept_at IS NULL)
+		   AND NOT EXISTS (
+		     SELECT 1 FROM treasury_address_reservations pr
+		     JOIN treasury_sweeps sw ON sw.reservation_id = pr.id
+		     WHERE pr.address = da.address AND sw.status IN ('pending', 'awaiting_gas', 'broadcast'))
 		 ORDER BY da.derivation_index ASC
 		 LIMIT 1`,
 		string(chain), tenantID, hasParent, parentID,

@@ -439,6 +439,9 @@ func TestWatcher_PollOnce_NeverSweepsTenantProvidedReservation(t *testing.T) {
 	if sweepCount != 0 {
 		t.Fatalf("expected zero sweeps for a tenant-provided reservation, got %d", sweepCount)
 	}
+	if len(sweeper.wake) != 0 {
+		t.Fatalf("a tenant-provided wallet's deposit must not wake the sweeper")
+	}
 }
 
 // TestWatcher_PollOnce_IgnoresDustDeposit is Phase 9's dust-filtering
