@@ -342,6 +342,12 @@ func (s *Store) handlePayoutReturned(ctx context.Context, attempt *settlementAtt
 // if non-nil, runs more writes (e.g. inserting a settlement_reversals row)
 // inside the same transaction as the CAS update and the event publish.
 func (s *Store) transitionSettlementAndPublish(ctx context.Context, st *Settlement, from, to Status, eventType string, extra func(pgx.Tx) error) (bool, error) {
+	return s.transitionSettlementAndPublishWith(ctx, st, from, to, eventType, nil, extra)
+}
+
+// transitionSettlementAndPublishWith is transitionSettlementAndPublish with
+// more fields in the event payload (what the tenant's webhook carries).
+func (s *Store) transitionSettlementAndPublishWith(ctx context.Context, st *Settlement, from, to Status, eventType string, payloadFields map[string]string, extra func(pgx.Tx) error) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("settlement: begin transition to %s: %w", to, err)
@@ -369,10 +375,14 @@ func (s *Store) transitionSettlementAndPublish(ctx context.Context, st *Settleme
 		// tenant_id lets notification (Phase 7) resolve a delivery
 		// destination straight from the payload, without depending on
 		// internal/settlement.
-		payload, err := json.Marshal(map[string]string{
+		fields := map[string]string{
 			"session_id": st.SessionID.String(),
 			"tenant_id":  st.TenantID.String(),
-		})
+		}
+		for k, v := range payloadFields {
+			fields[k] = v
+		}
+		payload, err := json.Marshal(fields)
 		if err != nil {
 			return false, fmt.Errorf("settlement: marshal %s payload: %w", eventType, err)
 		}

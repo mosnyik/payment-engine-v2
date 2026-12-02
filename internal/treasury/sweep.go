@@ -44,6 +44,14 @@ import (
 // and it is left alone. A gas-funding wallet too low to top an address up
 // pages ops but doesn't use up attempts — the sweep goes through once the
 // wallet is funded.
+//
+// Unrecorded funds: an expired session's address is no longer watched, so a
+// payment sent after expiry is never recorded as a deposit. A sweep takes
+// the whole balance anyway; when that balance is more than the recorded,
+// unswept deposits on the address (and, for a native coin, more than the gas
+// we topped it up with for earlier token sweeps), the difference is saved on
+// the sweep and ops are paged once it confirms, with the address's recently
+// expired sessions as the likely owners.
 
 // isStableAsset classifies USDT variants as "stable" for sweep batching.
 func isStableAsset(cryptoAsset string) bool {
@@ -91,6 +99,21 @@ type SweepAlert struct {
 	Attempt       int
 	MaxAttempts   int
 	Error         string
+
+	// SweepAlertUnrecordedFunds only: the amount beyond the recorded
+	// deposits, the sweep transaction that moved it, and the sessions that
+	// expired on this address recently (newest first).
+	Amount          decimal.Decimal
+	TxHash          string
+	ExpiredSessions []ExpiredSessionHint
+}
+
+// ExpiredSessionHint is a recently expired session that used a swept
+// address — a likely owner of a late payment found there.
+type ExpiredSessionHint struct {
+	SessionID      uuid.UUID
+	ExpectedAmount *decimal.Decimal
+	ExpiredAt      time.Time
 }
 
 type SweepAlertKind string
@@ -101,7 +124,25 @@ const (
 	// SweepAlertGasWalletLow: the gas-funding wallet can't top the address
 	// up; the sweep retries once the wallet is funded.
 	SweepAlertGasWalletLow SweepAlertKind = "gas_wallet_low"
+	// SweepAlertUnrecordedFunds: a confirmed sweep moved more than the
+	// address's recorded deposits — normally a payment sent after its
+	// session expired. The funds are safe in the sweep destination.
+	SweepAlertUnrecordedFunds SweepAlertKind = "unrecorded_funds"
 )
+
+// unrecordedFloor: differences at or below this are rounding and fee dust,
+// not a payment, and aren't reported.
+var unrecordedFloor = map[string]decimal.Decimal{
+	"BTC":  decimal.RequireFromString("0.00001"),
+	"ETH":  decimal.RequireFromString("0.0001"),
+	"BNB":  decimal.RequireFromString("0.0005"),
+	"TRX":  decimal.NewFromInt(1),
+	"USDT": decimal.RequireFromString("0.01"),
+}
+
+// expiredSessionLookback: how far back the unrecorded-funds page looks for
+// expired sessions on the address.
+const expiredSessionLookback = 7 * 24 * time.Hour
 
 // SweepAlerter pages ops (settlement's Telegram). Best-effort.
 type SweepAlerter interface {
@@ -325,14 +366,23 @@ func (s *Sweeper) send(ctx context.Context, sw openSweep, backend sweepChain, re
 			err = errors.New("treasury: still short of gas after a confirmed top-up")
 		} else {
 			log.Printf("treasury: sweeper: %s %s topped up with gas (%s); sweep waits for it", sw.Chain, req.Address, out.GasTxHash)
-			return s.store.markSweepAwaitingGas(ctx, sw.ID, out.GasTxHash)
+			return s.store.markSweepAwaitingGas(ctx, sw.ID, out.GasTxHash, out.GasAmount)
 		}
 	}
 	if err != nil {
 		return s.fail(ctx, sw, req.Address, err, prevGasLow)
 	}
 	log.Printf("treasury: sweeper: %s %s %s -> %s sent (%s)", sw.Chain, out.Amount, sw.CryptoAsset, req.Destination, out.TxHash)
-	return s.store.markSweepBroadcast(ctx, sw.ID, out.TxHash, out.Amount)
+	// The sweep is out either way; failing to work out the unrecorded part
+	// only costs the page.
+	unrecorded, err := s.store.unrecordedFunds(ctx, sw.ID, wallet.Chain(sw.Chain), sw.CryptoAsset, req.Address, out.Balance)
+	if err != nil {
+		log.Printf("treasury: sweeper: sweep %s: check for unrecorded funds: %v", sw.ID, err)
+	}
+	if unrecorded != nil {
+		log.Printf("treasury: sweeper: %s %s held %s %s beyond its recorded deposits", sw.Chain, req.Address, unrecorded, sw.CryptoAsset)
+	}
+	return s.store.markSweepBroadcast(ctx, sw.ID, out.TxHash, out.Amount, unrecorded)
 }
 
 // fail records a failed sweep (its deposits go back to unswept) and pages
@@ -377,7 +427,12 @@ func (s *Sweeper) follow(ctx context.Context, sw openSweep) error {
 		switch {
 		case state == txConfirmed:
 			log.Printf("treasury: sweeper: %s sweep %s confirmed", chain, sw.TxHash)
-			return s.store.confirmSweep(ctx, sw.ID)
+			confirmed, unrecorded, err := s.store.confirmSweep(ctx, sw.ID)
+			if err != nil || !confirmed || unrecorded == nil {
+				return err
+			}
+			s.alertUnrecorded(ctx, sw, *unrecorded)
+			return nil
 		case state == txFailed:
 			return s.fail(ctx, sw, sw.Address, fmt.Errorf("treasury: sweep transaction %s failed on-chain", sw.TxHash), false)
 		case state == txNotFound && time.Since(sw.BroadcastAt) > sweepDropAfter:
@@ -404,6 +459,37 @@ func (s *Sweeper) follow(ctx context.Context, sw openSweep) error {
 		return nil
 	}
 	return nil
+}
+
+// alertUnrecorded pages ops about funds a confirmed sweep moved beyond the
+// address's recorded deposits. Sent once: only the sweep's confirmation,
+// which happens once, calls it.
+func (s *Sweeper) alertUnrecorded(ctx context.Context, sw openSweep, amount decimal.Decimal) {
+	if s.alerter == nil {
+		return
+	}
+	hints, err := s.store.expiredSessionsOnAddress(ctx, wallet.Chain(sw.Chain), sw.Address, expiredSessionLookback)
+	if err != nil {
+		log.Printf("treasury: sweeper: sweep %s: list expired sessions on %s: %v", sw.ID, sw.Address, err)
+	}
+	alert := SweepAlert{
+		Kind: SweepAlertUnrecordedFunds, ReservationID: sw.ReservationID, Chain: sw.Chain, CryptoAsset: sw.CryptoAsset,
+		Address: sw.Address, Destination: sw.Destination, Attempt: sw.Attempt, MaxAttempts: s.maxAttempts,
+		Amount: amount, TxHash: sw.TxHash, ExpiredSessions: hints,
+	}
+	if err := s.alerter.AlertSweep(ctx, alert); err != nil {
+		log.Printf("treasury: sweeper: alert ops about unrecorded funds in sweep %s: %v", sw.ID, err)
+	}
+}
+
+// unrecordedAmount is what balance holds beyond the recorded deposits and
+// the gas allowance, or nil when that is at or below floor.
+func unrecordedAmount(balance, recorded, allowance, floor decimal.Decimal) *decimal.Decimal {
+	extra := balance.Sub(recorded).Sub(allowance)
+	if extra.LessThanOrEqual(floor) {
+		return nil
+	}
+	return &extra
 }
 
 // --- Store-level bookkeeping ---
@@ -518,11 +604,12 @@ func (s *Store) claimSweep(ctx context.Context, reservationID uuid.UUID, chain w
 	return sw, true, nil
 }
 
-func (s *Store) markSweepBroadcast(ctx context.Context, sweepID uuid.UUID, txHash string, amount decimal.Decimal) error {
+func (s *Store) markSweepBroadcast(ctx context.Context, sweepID uuid.UUID, txHash string, amount decimal.Decimal, unrecorded *decimal.Decimal) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE treasury_sweeps SET status = 'broadcast', tx_hash = $2, amount = $3, broadcast_at = now(), error = NULL, updated_at = now()
+		`UPDATE treasury_sweeps SET status = 'broadcast', tx_hash = $2, amount = $3, unrecorded_amount = $4,
+		   broadcast_at = now(), error = NULL, updated_at = now()
 		 WHERE id = $1`,
-		sweepID, txHash, amount,
+		sweepID, txHash, amount, unrecorded,
 	)
 	if err != nil {
 		return fmt.Errorf("treasury: record sweep broadcast: %w", err)
@@ -530,10 +617,10 @@ func (s *Store) markSweepBroadcast(ctx context.Context, sweepID uuid.UUID, txHas
 	return nil
 }
 
-func (s *Store) markSweepAwaitingGas(ctx context.Context, sweepID uuid.UUID, gasTxHash string) error {
+func (s *Store) markSweepAwaitingGas(ctx context.Context, sweepID uuid.UUID, gasTxHash string, gasAmount decimal.Decimal) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE treasury_sweeps SET status = 'awaiting_gas', gas_tx_hash = $2, updated_at = now() WHERE id = $1`,
-		sweepID, gasTxHash,
+		`UPDATE treasury_sweeps SET status = 'awaiting_gas', gas_tx_hash = $2, gas_top_up_amount = $3, updated_at = now() WHERE id = $1`,
+		sweepID, gasTxHash, gasAmount,
 	)
 	if err != nil {
 		return fmt.Errorf("treasury: record sweep gas top-up: %w", err)
@@ -542,31 +629,127 @@ func (s *Store) markSweepAwaitingGas(ctx context.Context, sweepID uuid.UUID, gas
 }
 
 // confirmSweep closes a sweep whose transaction confirmed and marks its
-// deposits swept.
-func (s *Store) confirmSweep(ctx context.Context, sweepID uuid.UUID) error {
+// deposits swept. confirmed is false when the sweep was no longer open
+// (already confirmed or failed); unrecorded is the amount it moved beyond
+// the recorded deposits, if any.
+func (s *Store) confirmSweep(ctx context.Context, sweepID uuid.UUID) (confirmed bool, unrecorded *decimal.Decimal, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("treasury: confirm sweep: %w", err)
+		return false, nil, fmt.Errorf("treasury: confirm sweep: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	tag, err := tx.Exec(ctx,
+	err = tx.QueryRow(ctx,
 		`UPDATE treasury_sweeps SET status = 'confirmed', confirmed_at = now(), updated_at = now()
-		 WHERE id = $1 AND status = 'broadcast'`,
+		 WHERE id = $1 AND status = 'broadcast'
+		 RETURNING unrecorded_amount`,
 		sweepID,
-	)
-	if err != nil {
-		return fmt.Errorf("treasury: confirm sweep: %w", err)
+	).Scan(&unrecorded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil
 	}
-	if tag.RowsAffected() == 0 {
-		return nil
+	if err != nil {
+		return false, nil, fmt.Errorf("treasury: confirm sweep: %w", err)
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE treasury_deposits SET swept_at = now(), updated_at = now() WHERE sweep_id = $1 AND swept_at IS NULL`,
 		sweepID,
 	); err != nil {
-		return fmt.Errorf("treasury: mark deposits swept: %w", err)
+		return false, nil, fmt.Errorf("treasury: mark deposits swept: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, nil, fmt.Errorf("treasury: confirm sweep: %w", err)
+	}
+	return true, unrecorded, nil
+}
+
+// unrecordedFunds is what a sweep of address found beyond what we know
+// about (see unrecordedAmount), or nil. Known: the address's unswept
+// deposits of the asset on this chain — confirmed ones, and detected ones
+// on a reservation still open (a deposit seen only as its session expired
+// is late too) — and, for the chain's native coin, the gas sent to the
+// address for token sweeps since its last confirmed native sweep (what's
+// left of it is still there).
+func (s *Store) unrecordedFunds(ctx context.Context, sweepID uuid.UUID, chain wallet.Chain, asset, address string, balance decimal.Decimal) (*decimal.Decimal, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT d.amount, r.crypto_network
+		 FROM treasury_deposits d
+		 JOIN treasury_address_reservations r ON r.id = d.reservation_id
+		 WHERE r.address = $1 AND upper(d.crypto_asset) = upper($2) AND d.swept_at IS NULL
+		   AND (d.status = 'confirmed' OR (d.status = 'detected' AND r.status = 'reserved'))`,
+		address, asset,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: recorded deposits on %s: %w", address, err)
+	}
+	type row struct {
+		Amount  decimal.Decimal
+		Network string
+	}
+	deposits, err := pgx.CollectRows(rows, pgx.RowToStructByPos[row])
+	if err != nil {
+		return nil, fmt.Errorf("treasury: recorded deposits on %s: %w", address, err)
+	}
+	recorded := decimal.Zero
+	for _, d := range deposits {
+		if c, _ := wallet.ChainForNetwork(d.Network); c == chain { // ETH and BSC share addresses
+			recorded = recorded.Add(d.Amount)
+		}
+	}
+
+	allowance := decimal.Zero
+	if strings.EqualFold(asset, nativeAsset[chain]) {
+		err := s.pool.QueryRow(ctx,
+			`SELECT COALESCE(SUM(g.gas_top_up_amount), 0)
+			 FROM treasury_sweeps g
+			 JOIN treasury_address_reservations gr ON gr.id = g.reservation_id
+			 WHERE gr.address = $1 AND g.chain = $2 AND g.gas_top_up_amount IS NOT NULL AND g.id <> $4
+			   AND g.created_at > COALESCE((
+			     SELECT max(n.created_at) FROM treasury_sweeps n
+			     JOIN treasury_address_reservations nr ON nr.id = n.reservation_id
+			     WHERE nr.address = $1 AND n.chain = $2 AND n.status = 'confirmed' AND upper(n.crypto_asset) = upper($3)
+			   ), '-infinity')`,
+			address, string(chain), asset, sweepID,
+		).Scan(&allowance)
+		if err != nil {
+			return nil, fmt.Errorf("treasury: gas left on %s: %w", address, err)
+		}
+	}
+
+	floor, ok := unrecordedFloor[strings.ToUpper(asset)]
+	if !ok && isStableAsset(asset) {
+		floor = unrecordedFloor["USDT"]
+	}
+	return unrecordedAmount(balance, recorded, allowance, floor), nil
+}
+
+// expiredSessionsOnAddress lists sessions on address (this chain) that
+// expired within lookback, newest first, at most five.
+func (s *Store) expiredSessionsOnAddress(ctx context.Context, chain wallet.Chain, address string, lookback time.Duration) ([]ExpiredSessionHint, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT s.id, r.expected_amount, s.updated_at, r.crypto_network
+		 FROM sessions s
+		 JOIN treasury_address_reservations r ON r.id = s.deposit_reservation_id
+		 WHERE r.address = $1 AND s.status = 'expired' AND s.updated_at > $2
+		 ORDER BY s.updated_at DESC
+		 LIMIT 20`,
+		address, time.Now().Add(-lookback),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: expired sessions on %s: %w", address, err)
+	}
+	defer rows.Close()
+	var out []ExpiredSessionHint
+	for rows.Next() {
+		var h ExpiredSessionHint
+		var network string
+		if err := rows.Scan(&h.SessionID, &h.ExpectedAmount, &h.ExpiredAt, &network); err != nil {
+			return nil, fmt.Errorf("treasury: scan expired session: %w", err)
+		}
+		if c, _ := wallet.ChainForNetwork(network); c == chain && len(out) < 5 {
+			out = append(out, h)
+		}
+	}
+	return out, rows.Err()
 }
 
 // failSweep closes an open sweep as failed and returns its deposits to

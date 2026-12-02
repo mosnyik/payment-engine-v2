@@ -129,9 +129,13 @@ type Session struct {
 	// PayoutAccountName is the account name the bank returned for the
 	// payout destination at creation, "" when no live check ran.
 	PayoutAccountName string
-	// CollectionMode is treasury.CollectionModeMerchant when the deposit
-	// address is the tenant's own wallet (settled by instruction to the
-	// merchant, never paid from our float), else CollectionModePlatform.
+	// CollectionMode is who ends up with the crypto, frozen when the address
+	// is issued: treasury.CollectionModeMerchant (ops switched the asset to
+	// the tenant's own wallet; settled by WhatsApp instruction),
+	// CollectionModeTenant (the tenant's registered wallet or its own parent
+	// mnemonic; the tenant pays out and reports it), else
+	// CollectionModePlatform (we pay out). Only platform is ever paid from
+	// our float.
 	CollectionMode string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time

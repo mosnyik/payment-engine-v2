@@ -565,7 +565,7 @@ func TestSweep_GasTopUpThenTokenSweep(t *testing.T) {
 	depositID := insertConfirmedDeposit(t, s, reservationID, "tx-usdt", decimal.NewFromInt(2000), time.Now())
 
 	fake := &fakeSweepChain{outcomes: []fakeSweepOutcome{
-		{out: sweepOutcome{GasTxHash: "0xgas"}},
+		{out: sweepOutcome{GasTxHash: "0xgas", GasAmount: decimal.RequireFromString("0.005")}},
 		{out: sweepOutcome{TxHash: "0xtoken", Amount: decimal.NewFromInt(2000)}},
 	}}
 	sweeper, _ := newTestSweeper(s, wallet.Ethereum, fake, SweepConfig{})
@@ -576,6 +576,13 @@ func TestSweep_GasTopUpThenTokenSweep(t *testing.T) {
 	rows := sweepRows(t, pool, reservationID)
 	if len(rows) != 1 || rows[0].Status != "awaiting_gas" || rows[0].GasTxHash != "0xgas" {
 		t.Fatalf("expected the sweep awaiting gas, got %+v", rows)
+	}
+	// The top-up is recorded, so a later native sweep of the address
+	// doesn't take what's left of it for a late payment.
+	var gasAmount decimal.Decimal
+	if err := pool.QueryRow(ctx, `SELECT gas_top_up_amount FROM treasury_sweeps WHERE id = $1`, rows[0].ID).Scan(&gasAmount); err != nil ||
+		!gasAmount.Equal(decimal.RequireFromString("0.005")) {
+		t.Fatalf("expected the 0.005 top-up recorded, got %s (%v)", gasAmount, err)
 	}
 
 	// Top-up not confirmed yet: wait.

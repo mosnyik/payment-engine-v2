@@ -181,6 +181,74 @@ paths:
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
+  /sessions/{sessionID}/payout:
+    get:
+      tags: [tenant]
+      summary: What you owe for a session whose crypto you collected
+      description: >
+        Only for sessions with collection_mode "tenant" (your own registered
+        wallet, or addresses derived from your own parent mnemonic): the
+        crypto is yours, so you pay the recipient and send our share (the
+        spread) to platform_share_account. Also announced by the
+        settlement.awaiting_tenant_payout webhook. 409 until the deposit is
+        confirmed, or for a session whose payout is ours.
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      responses:
+        "200":
+          description: The payout
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (code no_tenant_payout_waiting)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+    post:
+      tags: [tenant]
+      summary: Report your payout to the recipient
+      description: >
+        status "paid" (reference required: your transfer reference) settles
+        the session; reporting again is a 409. status "failed" (with a
+        reason) is recorded, ops are emailed, the
+        settlement.tenant_payout_failed webhook fires, and the payout stays
+        open for a later "paid".
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [paid, failed] }
+                reference: { type: string, maxLength: 255 }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Recorded; returns the payout as it now stands
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "400":
+          description: Bad report (unknown status, paid without a reference, too long)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (already settled, or not tenant-collected)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
   /kyc/verify:
     post:
       tags: [tenant]
@@ -1550,6 +1618,24 @@ components:
         approved: { type: boolean }
         reason: { type: string }
 
+    TenantPayout:
+      type: object
+      properties:
+        session_id: { type: string, format: uuid }
+        status: { type: string, enum: [awaiting_tenant_payout, settled] }
+        fiat_currency: { type: string }
+        payout_amount: { type: string, description: What you pay the session's recipient }
+        crypto_asset: { type: string }
+        crypto_amount: { type: string }
+        platform_share_amount: { type: string, description: Our spread, paid by you to platform_share_account }
+        platform_share_estimated: { type: boolean, description: true when the market price behind the share was unavailable and estimated }
+        platform_share_account:
+          type: object
+          properties:
+            bank: { type: string }
+            account_number: { type: string }
+            account_name: { type: string }
+        updated_at: { type: string, format: date-time }
     Session:
       type: object
       properties:

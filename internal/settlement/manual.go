@@ -118,12 +118,13 @@ func (s *Store) handToManualPayout(ctx context.Context, st *Settlement, reason s
 	return true, nil
 }
 
-// ManualSettle marks a settlement paid by hand: awaiting_manual_payout or
-// awaiting_merchant_payment -> settled. Records a 'manual' (or 'merchant')
-// attempt (settledBy goes in its payload as the audit trail), re-posts the
-// settlement_payout ledger claim for a manual payout (the last automatic
-// attempt's claim was reversed when it failed; a merchant settlement never
-// touched the ledger, since the merchant paid), then settles the session
+// ManualSettle marks a settlement paid by hand: awaiting_manual_payout,
+// awaiting_merchant_payment or awaiting_tenant_payout -> settled. Records a
+// 'manual' (or 'merchant'/'tenant') attempt (settledBy goes in its payload
+// as the audit trail), re-posts the settlement_payout ledger claim for a
+// manual payout (the last automatic attempt's claim was reversed when it
+// failed; a merchant or tenant settlement never touched the ledger, since
+// they paid), then settles the session
 // and releases the deposit reservation exactly like a provider success
 // webhook. CAS-guarded, so a second press is refused, not doubled.
 func (s *Store) ManualSettle(ctx context.Context, settlementID uuid.UUID, settledBy string) (*Settlement, error) {
@@ -132,16 +133,21 @@ func (s *Store) ManualSettle(ctx context.Context, settlementID uuid.UUID, settle
 		return nil, err
 	}
 	from := st.Status
-	if from != StatusAwaitingManualPayout && from != StatusAwaitingMerchantPayment {
+	if from != StatusAwaitingManualPayout && from != StatusAwaitingMerchantPayment && from != StatusAwaitingTenantPayout {
 		return st, fmt.Errorf("%w (status: %s)", ErrNotAwaitingManualPayout, st.Status)
 	}
-	merchant := from == StatusAwaitingMerchantPayment
+	// The merchant or the tenant paid, not us: nothing to post.
+	paidByThem := from != StatusAwaitingManualPayout
 
 	provider := ManualProviderName
 	idempotencyKey := fmt.Sprintf("settlement_payout:session_%s:manual", st.SessionID)
-	if merchant {
+	switch from {
+	case StatusAwaitingMerchantPayment:
 		provider = MerchantProviderName
 		idempotencyKey = fmt.Sprintf("merchant_settlement:session_%s", st.SessionID)
+	case StatusAwaitingTenantPayout:
+		provider = TenantProviderName
+		idempotencyKey = tenantPaidKey(st.SessionID)
 	}
 	auditPayload, err := json.Marshal(map[string]string{"settled_by": settledBy})
 	if err != nil {
@@ -171,7 +177,7 @@ func (s *Store) ManualSettle(ctx context.Context, settlementID uuid.UUID, settle
 		return current, fmt.Errorf("%w (status: %s)", ErrNotAwaitingManualPayout, current.Status)
 	}
 
-	if !merchant {
+	if !paidByThem {
 		accounts, err := s.resolveAccounts(ctx, st.TenantID, st.CryptoAsset, st.FiatCurrency)
 		if err != nil {
 			return nil, err

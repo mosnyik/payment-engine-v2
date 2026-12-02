@@ -66,6 +66,12 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	protected.With(gateway.RequirePermission(gateway.PermissionSessionsWrite)).Post("/sessions", sh.createSession)
 	protected.With(gateway.RequirePermission(gateway.PermissionSessionsRead)).Get("/sessions/{sessionID}", sh.getSession)
 
+	// Tenant payout: for a session whose crypto the tenant collected, what
+	// it owes (the recipient's payout, our share) and its report of it.
+	tph := &tenantPayoutHandlers{settlement: stores.settlement}
+	protected.With(gateway.RequirePermission(gateway.PermissionSessionsRead)).Get("/sessions/{sessionID}/payout", tph.get)
+	protected.With(gateway.RequirePermission(gateway.PermissionSessionsWrite)).Post("/sessions/{sessionID}/payout", tph.report)
+
 	// KYC as a service. Explicit permission only: an unscoped key doesn't
 	// get it, since every call is billed by the provider.
 	kh := &kycHandlers{kyc: stores.kyc}

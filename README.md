@@ -48,7 +48,7 @@ docker compose up
   ```
 - The rate fetcher (`ratefetcher`) is fully independent — it never needs the server running, only Postgres.
 - The deposit watcher (`deposit-watcher`, `cmd/watcher`) polls the chains for payments to the addresses the server issues. It restarts on its own, starts watching an address the moment it's issued (Postgres LISTEN/NOTIFY), and stops once the deposit is confirmed or the address has gone unpaid for `WATCHER_MAX_WATCH_AGE`. Enable the chains in `.env` (`BITCOIN_ENABLED`, `ETHEREUM_ENABLED`, `BSC_ENABLED`, `TRON_ENABLED` and their `*_API_URL`/`*_API_KEY`).
-- With `SWEEPER_ENABLED=true` the same container runs the sweeper, which moves confirmed deposits out of our HD addresses (to a tenant-supplied parent's main address, otherwise to the platform's — `GET /v2/admin/hd-wallet`). A sweep sends the on-chain balance less the network fee; deposits count as swept only once the sweep confirms; an address isn't reused while it holds unswept money; failed sweeps are retried (`SWEEP_MAX_ATTEMPTS`, `SWEEP_RETRY_DELAY`) and then paged to Telegram. USDT sweeps are topped up with gas from the platform gas wallet first — keep it funded. Tron sweeps need `TRON_GRPC_ENDPOINT`.
+- With `SWEEPER_ENABLED=true` the same container runs the sweeper, which moves confirmed deposits out of our HD addresses (to a tenant-supplied parent's main address, otherwise to the platform's — `GET /v2/admin/hd-wallet`). A sweep sends the on-chain balance less the network fee; deposits count as swept only once the sweep confirms; an address isn't reused while it holds unswept money; failed sweeps are retried (`SWEEP_MAX_ATTEMPTS`, `SWEEP_RETRY_DELAY`) and then paged to Telegram. USDT sweeps are topped up with gas from the platform gas wallet first — keep it funded. Tron sweeps need `TRON_GRPC_ENDPOINT`. When a session expires unpaid (30 minutes) its address is released and no longer watched, so a payment sent later isn't recorded; if a sweep finds more on an HD address than the deposits on record, ops get an "Unrecorded Funds Swept" Telegram page once it confirms, listing the sessions that recently expired on that address.
 
 ### Sandbox environment
 
@@ -121,12 +121,18 @@ go run ./cmd/adminctl -encrypt-seed
 
 Both print the lines to add to `.env` and store nothing. A tenant's own parent mnemonic is set with `PUT /v2/admin/tenants/{id}/hd-parent`; their addresses are then derived from it and swept to its main address.
 
+Who pays the recipient follows who gets the crypto (`sessions.collection_mode`, fixed when the address is reserved):
+
+- `platform` (platform-seed HD address): swept to our hot wallet, paid out by Hyparrow.
+- `merchant` (set per asset by ops): crypto goes to the merchant's wallet, settled by WhatsApp instruction.
+- `tenant` (the tenant's registered wallet, or an address from its own parent mnemonic): no payout by us and no ledger postings. The settlement waits in `awaiting_tenant_payout`; the `settlement.awaiting_tenant_payout` webhook and `GET /v2/sessions/{id}/payout` give the recipient payout and our share (the spread) with the `PROFIT_ACCOUNT_*` account to pay it to. The tenant reports with `POST /v2/sessions/{id}/payout`: `paid` (with a reference) settles; `failed` is recorded, emails ops, and keeps waiting. Ops can also complete it with `POST /v2/admin/settlements/{id}/complete`.
+
 ## API surface
 
 All routes are versioned under `/v2`.
 
 - **Public, unauthenticated**: `GET /v2/health`, `GET /v2/rate/{fiatCurrency}` — the current published FX rate (e.g. `/v2/rate/NGN`).
-- **Tenant-authenticated** (API key + HMAC signature): `POST /v2/sessions`, `GET /v2/sessions/{id}`.
+- **Tenant-authenticated** (API key + HMAC signature): `POST /v2/sessions`, `GET /v2/sessions/{id}`, and `GET`/`POST /v2/sessions/{id}/payout` for tenant-collected sessions (see Provisioning).
 - **Admin-authenticated** (`POST /v2/admin/login` to get a token): tenant onboarding, corridor entitlements, compliance hold review, settlement retry/reversal, notification dead-letter queue, ledger reconciliation — see `cmd/server/router.go` for the full list.
 - **Inbound webhooks** (self-verified by signature, not tenant/admin auth): settlement provider callbacks, Busha deposit notifications.
 

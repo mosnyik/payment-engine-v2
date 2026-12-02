@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/sirfi/payment-engine-v2/internal/treasury"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/sirfi/payment-engine-v2/internal/platform/eventbus"
 )
@@ -62,41 +61,44 @@ func (j *TTLJob) sweepOnce(ctx context.Context) error {
 // (expireTimedOutHolds, below) governs it, not this fixed clock — a hold
 // review often legitimately outlives 30 minutes.
 //
-// An expired merchant-collection session also releases its reservation: a
-// merchant's wallet is reused for every session, and an address can only
-// have one open reservation (idx_treasury_reservations_open_address), so
-// leaving it reserved would block that wallet for good.
+// An expired session's address reservation is released too, whatever
+// collected it (our HD address, the tenant's own wallet, a merchant
+// wallet): the deposit watcher only polls reserved addresses, so an expired
+// session stops being watched at once, and the address can be reserved
+// again (one open reservation per address,
+// idx_treasury_reservations_open_address). A payment sent after expiry is
+// therefore never matched; on our HD addresses the sweeper reports it as
+// unrecorded funds when it next sweeps that address (treasury sweep.go).
+//
+// The release is a second step, so it also catches any expired session
+// whose reservation an earlier pass didn't get to release (a crash between
+// the two steps).
 func (s *Store) expirePreDeposit(ctx context.Context) error {
 	cutoff := time.Now().Add(-SessionTTL)
-	rows, err := s.pool.Query(ctx,
+	if _, err := s.pool.Exec(ctx,
 		`UPDATE sessions SET status = 'expired', updated_at = now()
 		 WHERE status IN ('screening', 'pending') AND (created_at < $1
-		   OR (deposit_instructions->>'expires_at')::timestamptz < now())
-		 RETURNING deposit_reservation_id, collection_mode`,
+		   OR (deposit_instructions->>'expires_at')::timestamptz < now())`,
 		cutoff,
+	); err != nil {
+		return fmt.Errorf("session: expire pre-deposit: %w", err)
+	}
+
+	rows, err := s.pool.Query(ctx,
+		`SELECT r.id FROM treasury_address_reservations r
+		 JOIN sessions s ON s.deposit_reservation_id = r.id
+		 WHERE r.status = 'reserved' AND s.status = 'expired'`,
 	)
 	if err != nil {
-		return fmt.Errorf("session: expire pre-deposit: %w", err)
+		return fmt.Errorf("session: list expired reservations: %w", err)
 	}
-	var release []uuid.UUID
-	for rows.Next() {
-		var reservationID *uuid.UUID
-		var mode string
-		if err := rows.Scan(&reservationID, &mode); err != nil {
-			rows.Close()
-			return fmt.Errorf("session: expire pre-deposit: scan: %w", err)
-		}
-		if reservationID != nil && mode == treasury.CollectionModeMerchant {
-			release = append(release, *reservationID)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("session: expire pre-deposit: %w", err)
+	release, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return fmt.Errorf("session: list expired reservations: %w", err)
 	}
 	for _, id := range release {
 		if err := s.treasuryStore.ReleaseReservation(ctx, id); err != nil {
-			return fmt.Errorf("session: release expired merchant reservation: %w", err)
+			return fmt.Errorf("session: release expired session's reservation: %w", err)
 		}
 	}
 	return nil

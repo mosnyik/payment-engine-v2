@@ -151,6 +151,11 @@ func (s *Store) processSettlement(ctx context.Context, st *Settlement) error {
 	if sess.CollectionMode == treasury.CollectionModeMerchant {
 		return s.processMerchantSettlement(ctx, st, sess, cryptoAmount, lock, fiatValue)
 	}
+	// Same for a tenant that collects the crypto itself (its own wallet, or
+	// its own parent mnemonic): the tenant pays and reports it.
+	if sess.CollectionMode == treasury.CollectionModeTenant {
+		return s.processTenantSettlement(ctx, st, sess, cryptoAmount, lock, fiatValue)
+	}
 
 	// No fee is charged: the tenant is owed the full locked fiat value.
 	// 2Settle's margin is the spread already built into the locked rate

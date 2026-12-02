@@ -53,9 +53,9 @@ type AddressReservation struct {
 	// to send — what the watcher ranks candidate transactions against.
 	// nil when the reservation was made without a quote.
 	ExpectedAmount *decimal.Decimal
-	// CollectionMode is CollectionModeMerchant when the tenant's merchant
-	// collection setting put this address on its own wallet (set by
-	// ReserveAddress; not stored on the reservation — sessions keep it).
+	// CollectionMode is who ends up with the crypto — platform, merchant
+	// or tenant (set by ReserveAddress; not stored on the reservation —
+	// sessions keep it).
 	CollectionMode string
 }
 
@@ -72,8 +72,8 @@ type DepositInstructions struct {
 	AddressTag    string     `json:"address_tag,omitempty"`
 	Amount        string     `json:"amount"`
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	// CollectionMode is CollectionModeMerchant when the address is the
-	// tenant's own wallet (we never hold the crypto), else
+	// CollectionMode: CollectionModeMerchant or CollectionModeTenant when
+	// the crypto goes to the tenant (we never pay the fiat), else
 	// CollectionModePlatform. Not part of the stored instructions.
 	CollectionMode string `json:"-"`
 }
@@ -187,6 +187,13 @@ type Store struct {
 // Optional — nil-safe, see the bus field's doc comment.
 func (s *Store) SetEventBus(bus *eventbus.Bus) {
 	s.bus = bus
+}
+
+// RegisterCollectionProvider adds (or replaces) a collection adapter under
+// its Name, for corridors to bind. Call before the Store is in use — the
+// map isn't guarded. The built-in adapters are registered by New.
+func (s *Store) RegisterCollectionProvider(p CollectionProvider) {
+	s.providers[p.Name()] = p
 }
 
 // HasProvider reports whether name is a registered collection adapter
@@ -304,7 +311,18 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 			if isUniqueViolation(err) && provider.CustodyType() == CustodyTypeSelf && attempt < maxHDReserveAttempts {
 				continue
 			}
-			return r, err
+			if isUniqueViolation(err) && provider.CustodyType() == CustodyTypeTenantProvided {
+				// The tenant's wallet is waiting on another session's
+				// payment (one open reservation per address).
+				return nil, ErrAddressInUse
+			}
+			if err != nil {
+				return nil, err
+			}
+			if r.CollectionMode, err = s.bindingCollectionMode(ctx, r); err != nil {
+				return nil, err
+			}
+			return r, nil
 		}
 	}
 	if lastErr != nil {
@@ -389,15 +407,37 @@ func (s *Store) GetDepositInstructions(ctx context.Context, tenantID, corridorID
 	}, nil
 }
 
-// collectionModeFor: merchant only when the tenant's own merchant
-// collection setting chose the address. A corridor bound to
-// tenant_provided_wallet keeps settling through the payout pipeline as
-// before.
+// collectionModeFor is the reservation's mode, platform when unset.
 func collectionModeFor(r *AddressReservation) string {
-	if r.CollectionMode == CollectionModeMerchant {
-		return CollectionModeMerchant
+	if r.CollectionMode == "" {
+		return CollectionModePlatform
 	}
-	return CollectionModePlatform
+	return r.CollectionMode
+}
+
+// bindingCollectionMode decides who ends up with the crypto paid to an
+// address a corridor binding issued: the tenant for their own registered
+// wallet, and for an HD address derived from the parent mnemonic they gave
+// us (it's swept to their parent wallet); otherwise us.
+func (s *Store) bindingCollectionMode(ctx context.Context, r *AddressReservation) (string, error) {
+	switch r.CustodyType {
+	case CustodyTypeTenantProvided:
+		return CollectionModeTenant, nil
+	case CustodyTypeSelf:
+		chain, _ := wallet.ChainForNetwork(r.CryptoNetwork)
+		var tenantParent bool
+		err := s.pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM derived_addresses WHERE chain = $1 AND address = $2 AND parent_id IS NOT NULL)`,
+			string(chain), r.Address,
+		).Scan(&tenantParent)
+		if err != nil {
+			return "", fmt.Errorf("treasury: check address parent: %w", err)
+		}
+		if tenantParent {
+			return CollectionModeTenant, nil
+		}
+	}
+	return CollectionModePlatform, nil
 }
 
 // RecordCustodyBalance upserts the latest balance a partner-custodied

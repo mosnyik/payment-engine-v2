@@ -101,7 +101,8 @@ func TestSettlementDispatchAndOpsSurfaceOverHTTP(t *testing.T) {
 	if err := stores.treasury.RegisterTenantCustomWallet(ctx, tenantID, wallet.Ethereum, uniqueEVMAddress(t), ""); err != nil {
 		t.Fatalf("register tenant custom wallet: %v", err)
 	}
-	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, "tenant_provided_wallet", 1, true, nil); err != nil {
+	stores.treasury.RegisterCollectionProvider(platformTestCollection{})
+	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, platformTestCollectionName, 1, true, nil); err != nil {
 		t.Fatalf("upsert collection provider binding: %v", err)
 	}
 

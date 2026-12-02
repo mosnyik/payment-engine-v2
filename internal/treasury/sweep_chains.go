@@ -61,11 +61,16 @@ type sweepRequest struct {
 }
 
 // sweepOutcome: either the sweep went out (TxHash, Amount), or only a gas
-// top-up did (GasTxHash) and the sweep waits for it to confirm.
+// top-up did (GasTxHash, GasAmount) and the sweep waits for it to confirm.
+// Balance is the address's on-chain balance of the asset the sweep took
+// (Amount plus the network fee for native coins) — compared with the
+// recorded deposits to spot payments we never recorded.
 type sweepOutcome struct {
 	TxHash    string
 	Amount    decimal.Decimal
+	Balance   decimal.Decimal
 	GasTxHash string
+	GasAmount decimal.Decimal
 }
 
 var (
@@ -156,7 +161,7 @@ func (c *btcSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 	if err != nil {
 		return sweepOutcome{}, err
 	}
-	return sweepOutcome{TxHash: strings.TrimSpace(txID), Amount: decimal.New(total-fee, -8)}, nil
+	return sweepOutcome{TxHash: strings.TrimSpace(txID), Amount: decimal.New(total-fee, -8), Balance: decimal.New(total, -8)}, nil
 }
 
 func (c *btcSweepChain) txState(ctx context.Context, txHash string) (sweepTxState, error) {
@@ -251,7 +256,7 @@ func (c *evmSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 		if err != nil {
 			return sweepOutcome{}, err
 		}
-		return sweepOutcome{TxHash: txHash, Amount: decimal.NewFromBigInt(amount, -18)}, nil
+		return sweepOutcome{TxHash: txHash, Amount: decimal.NewFromBigInt(amount, -18), Balance: balance}, nil
 	}
 
 	contract, ok := usdtContractAddress[c.api.chain]
@@ -276,14 +281,15 @@ func (c *evmSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 		if err != nil {
 			return sweepOutcome{}, err
 		}
-		return sweepOutcome{GasTxHash: gasTx}, nil
+		return sweepOutcome{GasTxHash: gasTx, GasAmount: decimal.NewFromBigInt(topUp, -18)}, nil
 	}
 
 	txHash, err := c.sendToken(ctx, req.Key, contract, req.Destination, tokenRaw, gasPrice.BigInt())
 	if err != nil {
 		return sweepOutcome{}, err
 	}
-	return sweepOutcome{TxHash: txHash, Amount: decimal.NewFromBigInt(tokenRaw, -usdtDecimals[c.api.chain])}, nil
+	tokenAmount := decimal.NewFromBigInt(tokenRaw, -usdtDecimals[c.api.chain])
+	return sweepOutcome{TxHash: txHash, Amount: tokenAmount, Balance: tokenAmount}, nil
 }
 
 func (c *evmSweepChain) topUp(ctx context.Context, gasKey *btcec.PrivateKey, to string, amountWei, gasPriceWei *big.Int) (string, error) {
@@ -549,7 +555,7 @@ func (c *tronSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutc
 		if err != nil {
 			return sweepOutcome{}, err
 		}
-		return sweepOutcome{TxHash: txID, Amount: decimal.New(amount, -6)}, nil
+		return sweepOutcome{TxHash: txID, Amount: decimal.New(amount, -6), Balance: decimal.New(acct.BalanceSun, -6)}, nil
 	}
 
 	contract := usdtContractAddress[wallet.Tron]
@@ -581,13 +587,14 @@ func (c *tronSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutc
 		if err != nil {
 			return sweepOutcome{}, fmt.Errorf("treasury: gas top-up: %w", err)
 		}
-		return sweepOutcome{GasTxHash: gasTx}, nil
+		return sweepOutcome{GasTxHash: gasTx, GasAmount: decimal.New(topUp, -6)}, nil
 	}
 	txID, err := c.sender.SweepTRC20(ctx, req.Key, req.Destination, contract, raw, tronTRC20FeeLimitSun)
 	if err != nil {
 		return sweepOutcome{}, err
 	}
-	return sweepOutcome{TxHash: txID, Amount: decimal.NewFromBigInt(raw, -usdtDecimals[wallet.Tron])}, nil
+	tokenAmount := decimal.NewFromBigInt(raw, -usdtDecimals[wallet.Tron])
+	return sweepOutcome{TxHash: txID, Amount: tokenAmount, Balance: tokenAmount}, nil
 }
 
 func (c *tronSweepChain) txState(ctx context.Context, txHash string) (sweepTxState, error) {

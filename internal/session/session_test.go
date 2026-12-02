@@ -137,7 +137,8 @@ func setupTestEnv(t *testing.T, providerName string, decision compliance.Decisio
 	if err := treasuryStore.RegisterTenantCustomWallet(ctx, tenantID, wallet.Ethereum, uniqueEVMAddress(t), ""); err != nil {
 		t.Fatalf("register tenant custom wallet: %v", err)
 	}
-	if _, err := corridorStore.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, "tenant_provided_wallet", 1, true, nil); err != nil {
+	treasuryStore.RegisterCollectionProvider(platformTestCollection{})
+	if _, err := corridorStore.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, platformTestCollectionName, 1, true, nil); err != nil {
 		t.Fatalf("upsert collection provider binding: %v", err)
 	}
 

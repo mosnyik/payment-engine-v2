@@ -14,11 +14,22 @@ import (
 	"github.com/sirfi/payment-engine-v2/internal/treasury/wallet"
 )
 
-// Collection modes (treasury_tenant_collection_modes). An asset a tenant
-// hasn't set uses the corridor's own collection bindings.
+// Collection modes. Ops switch an asset to merchant per tenant
+// (treasury_tenant_collection_modes); an asset left unset uses the
+// corridor's own collection bindings, whose address decides between
+// platform and tenant (see ReserveAddress). Frozen on the session.
 const (
+	// CollectionModePlatform: the crypto is ours (a platform-seed HD
+	// address, or a partner custodian); we pay the fiat out.
 	CollectionModePlatform = "platform"
+	// CollectionModeMerchant: the tenant's own wallet, switched on by ops;
+	// the merchant is told on WhatsApp what to pay.
 	CollectionModeMerchant = "merchant"
+	// CollectionModeTenant: the crypto goes to the tenant — the wallet they
+	// registered, or an HD address of the parent mnemonic they gave us
+	// (swept to their parent wallet). The tenant pays the recipient and our
+	// spread, and reports the payout (POST /v2/sessions/{id}/payout).
+	CollectionModeTenant = "tenant"
 )
 
 var (

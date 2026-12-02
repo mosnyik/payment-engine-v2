@@ -32,15 +32,22 @@ var webhookEvents = map[string]bool{
 	"session.deposit_review_accepted": true,
 	"session.deposit_rejected":        true,
 	"settlement.dispatched":           true,
-	"settlement.completed":            true,
-	"settlement.failed":               true,
-	"settlement.reversed":             true,
+	// Tenant payout (the tenant collected the crypto): what to pay the
+	// recipient and us, and a payout the tenant reported as failed.
+	"settlement.awaiting_tenant_payout": true,
+	"settlement.tenant_payout_failed":   true,
+	"settlement.completed":              true,
+	"settlement.failed":                 true,
+	"settlement.reversed":               true,
 }
 
 var emailEvents = map[string]bool{
-	"settlement.failed":       true,
-	"settlement.reversed":     true,
-	"compliance.hold_created": true,
+	// A tenant reported its own payout to the recipient as failed: ops
+	// follow up, the settlement waits for a successful report.
+	"settlement.tenant_payout_failed": true,
+	"settlement.failed":               true,
+	"settlement.reversed":             true,
+	"compliance.hold_created":         true,
 	// session.deposit_review: a detected Bitcoin payment was replaced by
 	// fee; ops must accept or reject it (POST /admin/sessions/{id}/deposit-review).
 	"session.deposit_review": true,

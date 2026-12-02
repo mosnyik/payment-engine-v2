@@ -52,6 +52,31 @@ func TestTTLJob_ExpiresPendingSessionPastTTL(t *testing.T) {
 	if got.Status != session.StatusExpired {
 		t.Fatalf("expected expired, got %s", got.Status)
 	}
+	// Its address is released, so the watcher stops checking it (it polls
+	// only reserved addresses) — here a tenant-provided wallet.
+	if status := reservationStatus(t, env, sess); status != "released" {
+		t.Fatalf("expected the expired session's reservation released, got %s", status)
+	}
+}
+
+// An expired session whose reservation is still open (the process stopped
+// between expiring it and releasing it) is released on the next pass.
+func TestTTLJob_ReleasesReservationLeftOpenByEarlierExpiry(t *testing.T) {
+	env := setupTestEnv(t, "always-approve", compliance.Decision{Approved: true, Reason: "ok"})
+	sess := env.createSession(t, decimal.NewFromInt(100))
+	if _, err := env.pool.Exec(context.Background(),
+		`UPDATE sessions SET status = 'expired' WHERE id = $1`, sess.ID); err != nil {
+		t.Fatalf("expire session: %v", err)
+	}
+	if status := reservationStatus(t, env, sess); status != "reserved" {
+		t.Fatalf("setup: expected the reservation still reserved, got %s", status)
+	}
+
+	runTTLSweep(t, env)
+
+	if status := reservationStatus(t, env, sess); status != "released" {
+		t.Fatalf("expected the left-open reservation released, got %s", status)
+	}
 }
 
 func TestTTLJob_DoesNotExpireInFlightDepositButMarksSLABreach(t *testing.T) {
@@ -79,6 +104,9 @@ func TestTTLJob_DoesNotExpireInFlightDepositButMarksSLABreach(t *testing.T) {
 	}
 	if got.SLABreachedAt == nil {
 		t.Fatal("expected sla_breached_at to be set once the 30-minute mark passes, even though status is untouched")
+	}
+	if status := reservationStatus(t, env, sess); status != "reserved" {
+		t.Fatalf("a session with a deposit in flight keeps its address watched, got reservation %s", status)
 	}
 	assertOutboxEvent(t, env, "session.sla_breached", sess.ID)
 

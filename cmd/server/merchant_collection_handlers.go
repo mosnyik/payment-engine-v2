@@ -103,8 +103,8 @@ func (h *merchantCollectionHandlers) update(w http.ResponseWriter, r *http.Reque
 }
 
 // POST /v2/admin/settlements/{settlementID}/complete — marks a settlement
-// waiting on a manual payout or on the merchant (merchant collection) as
-// paid; the same compare-and-set as the Telegram "Settlement completed"
+// waiting on a manual payout, on the merchant (merchant collection) or on
+// the tenant (tenant payout) as paid; the same compare-and-set as the Telegram "Settlement completed"
 // button, so only the first of the two ever wins.
 func (h *settlementHandlers) completeSettlement(w http.ResponseWriter, r *http.Request) {
 	settlementID, err := uuid.Parse(chi.URLParam(r, "settlementID"))
