@@ -193,7 +193,8 @@ func setupTestEnv(t *testing.T, providers ...*fakeSettlementProvider) *testEnv {
 	if err := treasuryStore.RegisterTenantCustomWallet(ctx, tenantID, wallet.Ethereum, uniqueEVMAddress(t), ""); err != nil {
 		t.Fatalf("register tenant custom wallet: %v", err)
 	}
-	if _, err := corridorStore.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, "tenant_provided_wallet", 1, true, nil); err != nil {
+	treasuryStore.RegisterCollectionProvider(platformTestCollection{})
+	if _, err := corridorStore.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, platformTestCollectionName, 1, true, nil); err != nil {
 		t.Fatalf("upsert collection provider binding: %v", err)
 	}
 
@@ -267,7 +268,7 @@ func (e *testEnv) createDepositConfirmedSessionTo(t *testing.T, fiatAmount, cryp
 	t.Helper()
 	ctx := context.Background()
 
-	sess, err := e.session.CreateSession(ctx, e.tenantID, "USDT", string(wallet.Ethereum), e.fiat, fiatAmount, destination)
+	sess, err := e.session.CreateSession(ctx, e.tenantID, "USDT", string(wallet.Ethereum), e.fiat, fiatAmount, destination, "")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -276,8 +277,8 @@ func (e *testEnv) createDepositConfirmedSessionTo(t *testing.T, fiatAmount, cryp
 	}
 
 	if _, err := e.pool.Exec(ctx,
-		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, amount, tx_reference, confirmed_at)
-		 VALUES ($1, 'confirmed', 'USDT', $2, $3, now())`,
+		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, crypto_network, amount, tx_reference, confirmed_at)
+		 SELECT $1, 'confirmed', 'USDT', r.crypto_network, $2, $3, now() FROM treasury_address_reservations r WHERE r.id = $1`,
 		*sess.DepositReservationID, cryptoAmount, "tst-"+uuid.NewString(),
 	); err != nil {
 		t.Fatalf("insert confirmed deposit: %v", err)

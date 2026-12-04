@@ -250,7 +250,7 @@ func TestHandleDepositWebhook_DetectedThenConfirmed(t *testing.T) {
 	pool := openTestPool(t)
 	cs, corridorID := setupCorridor(t, pool)
 	s := newTestStore(pool, cs)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	detectedBody := webhookBody(t, string(DepositEventDetected), r.ProviderReference, r.CryptoAsset, decimal.NewFromInt(1))
@@ -287,7 +287,7 @@ func TestHandleDepositWebhook_ConfirmedBeforeDetected(t *testing.T) {
 	pool := openTestPool(t)
 	cs, corridorID := setupCorridor(t, pool)
 	s := newTestStore(pool, cs)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	body := webhookBody(t, string(DepositEventConfirmed), r.ProviderReference, r.CryptoAsset, decimal.NewFromInt(1))
@@ -308,7 +308,7 @@ func TestHandleDepositWebhook_ReplayIsNoOp(t *testing.T) {
 	pool := openTestPool(t)
 	cs, corridorID := setupCorridor(t, pool)
 	s := newTestStore(pool, cs)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	body := webhookBody(t, string(DepositEventDetected), r.ProviderReference, r.CryptoAsset, decimal.NewFromInt(1))
@@ -334,7 +334,7 @@ func TestHandleDepositWebhook_PublishesEventsOnlyOnRealTransitions(t *testing.T)
 	s := newTestStore(pool, cs)
 	bus := eventbus.New(pool, 50)
 	s.SetEventBus(bus)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	countEvents := func(eventType string) int {
@@ -393,7 +393,7 @@ func TestHandleDepositWebhook_NoEventBusIsSafe(t *testing.T) {
 	pool := openTestPool(t)
 	cs, corridorID := setupCorridor(t, pool)
 	s := newTestStore(pool, cs)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	body := webhookBody(t, string(DepositEventDetected), r.ProviderReference, r.CryptoAsset, decimal.NewFromInt(1))
@@ -407,7 +407,7 @@ func TestHandleDepositWebhook_InvalidSignature(t *testing.T) {
 	pool := openTestPool(t)
 	cs, corridorID := setupCorridor(t, pool)
 	s := newTestStore(pool, cs)
-	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t))
+	r := reserveTestAddress(t, s, corridorID, "ref-"+uniqueAsset(t)+"-"+uuid.NewString()[:8])
 	ctx := context.Background()
 
 	body := webhookBody(t, string(DepositEventDetected), r.ProviderReference, r.CryptoAsset, decimal.NewFromInt(1))

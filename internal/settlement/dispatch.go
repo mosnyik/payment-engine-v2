@@ -14,6 +14,7 @@ import (
 	"github.com/sirfi/payment-engine-v2/internal/corridor"
 	"github.com/sirfi/payment-engine-v2/internal/ledger"
 	"github.com/sirfi/payment-engine-v2/internal/session"
+	"github.com/sirfi/payment-engine-v2/internal/treasury"
 )
 
 // settlementAccounts is the five ledger accounts one settlement's postings
@@ -144,6 +145,17 @@ func (s *Store) processSettlement(ctx context.Context, st *Settlement) error {
 		return fmt.Errorf("settlement: get rate lock: %w", err)
 	}
 	fiatValue := lock.CryptoToFiat(cryptoAmount)
+
+	// The crypto went to the tenant's own wallet: nothing for us to pay out
+	// and nothing to post — the merchant pays the recipient and our spread.
+	if sess.CollectionMode == treasury.CollectionModeMerchant {
+		return s.processMerchantSettlement(ctx, st, sess, cryptoAmount, lock, fiatValue)
+	}
+	// Same for a tenant that collects the crypto itself (its own wallet, or
+	// its own parent mnemonic): the tenant pays and reports it.
+	if sess.CollectionMode == treasury.CollectionModeTenant {
+		return s.processTenantSettlement(ctx, st, sess, cryptoAmount, lock, fiatValue)
+	}
 
 	// No fee is charged: the tenant is owed the full locked fiat value.
 	// 2Settle's margin is the spread already built into the locked rate
@@ -326,6 +338,13 @@ func (s *Store) dispatchAttempt(ctx context.Context, st *Settlement) error {
 	}
 	st.AttemptCount = attemptNumber
 
+	description := ""
+	if sess, err := s.sessionStore.GetSession(ctx, st.SessionID); err == nil {
+		description = sess.Description
+	} else {
+		log.Printf("settlement: %s load session description: %v", st.ID, err)
+	}
+
 	result, err := provider.Dispatch(ctx, PayoutRequest{
 		SessionID:             st.SessionID,
 		AttemptNumber:         attemptNumber,
@@ -333,6 +352,7 @@ func (s *Store) dispatchAttempt(ctx context.Context, st *Settlement) error {
 		FiatCurrency:          st.FiatCurrency,
 		Amount:                st.TenantPayableAmount,
 		Destination:           destination,
+		Description:           description,
 	})
 	if err != nil {
 		return fmt.Errorf("settlement: dispatch to %q: %w", provider.Name(), err)

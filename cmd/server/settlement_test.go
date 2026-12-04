@@ -101,7 +101,8 @@ func TestSettlementDispatchAndOpsSurfaceOverHTTP(t *testing.T) {
 	if err := stores.treasury.RegisterTenantCustomWallet(ctx, tenantID, wallet.Ethereum, uniqueEVMAddress(t), ""); err != nil {
 		t.Fatalf("register tenant custom wallet: %v", err)
 	}
-	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, "tenant_provided_wallet", 1, true, nil); err != nil {
+	stores.treasury.RegisterCollectionProvider(platformTestCollection{})
+	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, platformTestCollectionName, 1, true, nil); err != nil {
 		t.Fatalf("upsert collection provider binding: %v", err)
 	}
 
@@ -216,8 +217,8 @@ func TestSettlementDispatchAndOpsSurfaceOverHTTP(t *testing.T) {
 	// requested fiat_amount — a real row is required here, same as
 	// internal/settlement/settlement_test.go's createDepositConfirmedSession.
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, amount, tx_reference, confirmed_at)
-		 VALUES ($1, 'confirmed', 'USDT', $2, $3, now())`,
+		`INSERT INTO treasury_deposits (reservation_id, status, crypto_asset, crypto_network, amount, tx_reference, confirmed_at)
+		 SELECT $1, 'confirmed', 'USDT', r.crypto_network, $2, $3, now() FROM treasury_address_reservations r WHERE r.id = $1`,
 		reservationID, decimal.NewFromInt(100), "settlement-http-test-deposit-"+uuid.NewString(),
 	); err != nil {
 		t.Fatalf("insert confirmed deposit: %v", err)

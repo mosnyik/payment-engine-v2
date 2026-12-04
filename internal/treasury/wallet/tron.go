@@ -14,6 +14,7 @@ import (
 	"github.com/fbsobreira/gotron-sdk/pkg/proto/api"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // validateTronAddress accepts any well-formed Base58Check Tron address.
@@ -54,11 +55,28 @@ func NewTronClient(grpcEndpoint string) *TronClient {
 	return &TronClient{grpc: client.NewGrpcClient(grpcEndpoint)}
 }
 
-// Connect establishes the gRPC connection over TLS (TronGrid's public
-// endpoints require it).
-func (c *TronClient) Connect() error {
-	creds := credentials.NewTLS(&tls.Config{})
+// Connect sets up the gRPC connection. TronGrid's public gRPC endpoint
+// (grpc.trongrid.io:50051) is plaintext; useTLS is for a provider that
+// serves gRPC over TLS. apiKey, when set, goes out as TRON-PRO-API-KEY
+// metadata (TronGrid rate-limits keyless clients hard).
+func (c *TronClient) Connect(apiKey string, useTLS bool) error {
+	if apiKey != "" {
+		if err := c.grpc.SetAPIKey(apiKey); err != nil {
+			return err
+		}
+	}
+	creds := insecure.NewCredentials()
+	if useTLS {
+		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	}
 	return c.grpc.Start(grpc.WithTransportCredentials(creds))
+}
+
+// Close closes the gRPC connection.
+func (c *TronClient) Close() {
+	if c.grpc.Conn != nil {
+		c.grpc.Stop()
+	}
 }
 
 // SweepTRX builds, signs, and broadcasts a native TRX transfer of the

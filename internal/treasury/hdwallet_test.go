@@ -2,7 +2,6 @@ package treasury
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -15,80 +14,18 @@ const hdWalletTestMnemonic = "abandon abandon abandon abandon abandon abandon ab
 
 var hdWalletTestEncryptionKey = []byte("01234567890123456789012345678901"[:32])
 
-func TestInitializeAndLoadHDWalletSeed_RoundTrip(t *testing.T) {
-	pool := openTestPool(t)
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM hd_wallet_seed WHERE id = 1`)
-	})
-
-	s := New(pool, corridor.New(pool), Config{})
-	ctx := context.Background()
-
-	if err := s.InitializeHDWalletSeed(ctx, hdWalletTestMnemonic, hdWalletTestEncryptionKey); err != nil {
-		t.Fatalf("initialize seed: %v", err)
-	}
-
-	loaded := New(pool, corridor.New(pool), Config{})
-	if err := loaded.LoadHDWalletSeed(ctx, hdWalletTestEncryptionKey); err != nil {
-		t.Fatalf("load seed: %v", err)
-	}
-	defer loaded.Close()
-
-	addr1, err := wallet.DeriveAddress(loaded.seed, wallet.Ethereum, 0)
-	if err != nil {
-		t.Fatalf("derive address from loaded seed: %v", err)
-	}
-
-	directSeed, err := wallet.NewSeed(hdWalletTestMnemonic)
-	if err != nil {
-		t.Fatalf("new seed: %v", err)
-	}
-	defer directSeed.Close()
-	addr2, err := wallet.DeriveAddress(directSeed, wallet.Ethereum, 0)
-	if err != nil {
-		t.Fatalf("derive address from direct seed: %v", err)
-	}
-
-	if addr1 != addr2 {
-		t.Fatalf("seed round-tripped through DB encryption produced a different address: %s vs %s", addr1, addr2)
-	}
-}
-
-func TestInitializeHDWalletSeed_RejectsDoubleInit(t *testing.T) {
-	pool := openTestPool(t)
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM hd_wallet_seed WHERE id = 1`)
-	})
-
-	s := New(pool, corridor.New(pool), Config{})
-	ctx := context.Background()
-
-	if err := s.InitializeHDWalletSeed(ctx, hdWalletTestMnemonic, hdWalletTestEncryptionKey); err != nil {
-		t.Fatalf("first initialize: %v", err)
-	}
-	err := s.InitializeHDWalletSeed(ctx, hdWalletTestMnemonic, hdWalletTestEncryptionKey)
-	if !errors.Is(err, ErrHDWalletAlreadyInitialized) {
-		t.Fatalf("expected ErrHDWalletAlreadyInitialized, got %v", err)
-	}
-}
-
-func TestLoadHDWalletSeed_NotInitialized(t *testing.T) {
-	pool := openTestPool(t)
-	s := New(pool, corridor.New(pool), Config{})
-	err := s.LoadHDWalletSeed(context.Background(), hdWalletTestEncryptionKey)
-	if !errors.Is(err, ErrHDWalletNotInitialized) {
-		t.Fatalf("expected ErrHDWalletNotInitialized, got %v", err)
-	}
-}
-
+// storeWithSeed loads the test mnemonic as the platform seed, the way
+// startup does (encrypted .env value + key).
 func storeWithSeed(t *testing.T, s *Store) {
 	t.Helper()
-	seed, err := wallet.NewSeed(hdWalletTestMnemonic)
+	encrypted, err := EncryptHDSeed(hdWalletTestMnemonic, hdWalletTestEncryptionKey)
 	if err != nil {
-		t.Fatalf("new seed: %v", err)
+		t.Fatalf("encrypt seed: %v", err)
 	}
-	t.Cleanup(seed.Close)
-	s.seed = seed
+	if err := s.LoadHDWalletSeed(encrypted, hdWalletTestEncryptionKey); err != nil {
+		t.Fatalf("load seed: %v", err)
+	}
+	t.Cleanup(s.Close)
 }
 
 func TestAllocateOrReuseAddress_DerivesNewWhenNoneFree(t *testing.T) {

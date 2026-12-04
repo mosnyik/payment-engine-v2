@@ -136,7 +136,7 @@ type LedgerConfig struct {
 // SessionConfig is Phase 5's session module's operational tuning. The
 // 30-minute TTL/SLA line itself is a fixed design decision (ARCHITECTURE.md
 // §8), not an ops knob — only how often the background sweep checks for it
-// is configurable here, same split rate.slippageBuffer/DefaultLockTTL draws.
+// is configurable here, same split rate.DefaultLockTTL draws.
 type SessionConfig struct {
 	TTLCheckInterval time.Duration // default 30s
 }
@@ -200,13 +200,14 @@ type CollectionProviderConfig struct {
 type TreasuryConfig struct {
 	Busha CollectionProviderConfig
 
-	// HDWalletSeedEncryptionKey decrypts the singleton hd_wallet_seed row
-	// (see internal/treasury.LoadHDWalletSeed) — same interim
-	// key-in-config pattern as TenantSecretEncryptionKey, structurally
-	// separated from the ciphertext it protects (which lives in the DB,
-	// not here), fixing the exact v1 audit gap where both sat in the same
-	// .env file.
+	// HDWalletSeedEncryptionKey (HD_SEED_ENCRYPTION_KEY, 32 bytes hex)
+	// decrypts HDSeedPhraseEncrypted and the tenant-supplied parent
+	// mnemonics stored in treasury_hd_parents.
 	HDWalletSeedEncryptionKey []byte
+	// HDSeedPhraseEncrypted (HD_SEED_PHRASE_ENCRYPTED) is the platform's
+	// BIP39 mnemonic, AES-256-GCM encrypted in v1's iv:authTag:ciphertext
+	// format — the same .env values as v1. Empty leaves HD wallets off.
+	HDSeedPhraseEncrypted string
 
 	Bitcoin  ChainConfig
 	Ethereum ChainConfig
@@ -258,12 +259,32 @@ type HyparrowConfig struct {
 
 // TelegramConfig configures the ops Telegram group settlement falls back to
 // for manual payout (internal/settlement/manual.go). Env names match v1's.
+// ChatID (TELEGRAM_CHAT_ID) is one or more ops chat IDs, comma-separated;
+// every alert goes to each.
 type TelegramConfig struct {
 	Enabled       bool
 	BotToken      string
 	ChatID        string
 	WebhookSecret string
 	APIURL        string
+}
+
+// WhatsAppConfig is Meta's WhatsApp Cloud API for merchant-collection
+// settlement: the instruction template out and merchants' replies in
+// (internal/settlement/whatsapp.go). Env names match v1's.
+type WhatsAppConfig struct {
+	SettlementEnabled   bool
+	PhoneNumberID       string
+	AccessToken         string
+	GraphVersion        string
+	BaseURL             string
+	TemplateName        string
+	TemplateLang        string
+	AppSecret           string
+	WebhookVerifyToken  string
+	ProfitAccountBank   string
+	ProfitAccountNumber string
+	ProfitAccountName   string
 }
 
 // SettlementConfig is settlement's operational tuning — see
@@ -282,6 +303,7 @@ type SettlementConfig struct {
 	HydrogenPay SettlementProviderConfig
 	Hyparrow    HyparrowConfig
 	Telegram    TelegramConfig
+	WhatsApp    WhatsAppConfig
 
 	DispatchPollInterval     time.Duration // default 3s — settlement must be near-real-time
 	TimeoutCheckPollInterval time.Duration // default 60s
@@ -332,6 +354,10 @@ type ChainConfig struct {
 // WatcherConfig is the self-custody deposit watcher's operational tuning.
 type WatcherConfig struct {
 	PollInterval time.Duration // default 30s, matches v1's cadence
+	// MaxWatchAge (WATCHER_MAX_WATCH_AGE, default 24h): an address with no
+	// payment seen this long after it was issued stops being polled, so
+	// abandoned sessions don't spend explorer quota forever.
+	MaxWatchAge time.Duration
 }
 
 // SweepConfig is the stable-asset batch-sweep policy's tuning (volatile
@@ -339,6 +365,23 @@ type WatcherConfig struct {
 // volatile/stable split has no v1 equivalent (confirmed absent there); the
 // defaults below are this system's own choice, not ported.
 type SweepConfig struct {
+	// Enabled (SWEEPER_ENABLED, default false) runs the sweeper in the
+	// deposit-watcher container (cmd/watcher).
+	Enabled bool
+	// PollInterval (SWEEP_POLL_INTERVAL, default 1m): how often it looks for
+	// due sweeps and follows sent ones; a confirmed deposit also wakes it.
+	PollInterval time.Duration
+	// MaxAttempts (SWEEP_MAX_ATTEMPTS, default 5): attempts before a failing
+	// sweep is left for ops (paged on Telegram).
+	MaxAttempts int
+	// RetryDelay (SWEEP_RETRY_DELAY, default 10m): wait after a failure.
+	RetryDelay time.Duration
+	// TronGRPCEndpoint (TRON_GRPC_ENDPOINT, e.g. grpc.trongrid.io:50051)
+	// signs and broadcasts Tron sweeps. Reads still go through TRON_API_URL.
+	TronGRPCEndpoint string
+	// TronGRPCTLS (TRON_GRPC_TLS, default false): TronGrid's public gRPC
+	// port is plaintext; set for a provider that serves gRPC over TLS.
+	TronGRPCTLS bool
 	// StableBalanceThreshold is a decimal string (parsed by
 	// internal/treasury, not here, to keep this package free of the
 	// decimal dependency) — once a stable-asset address's confirmed,
@@ -460,36 +503,48 @@ func Load(source Source) (*Config, error) {
 		CurrentRateInterval: durationOrDefault(source, "RATE_CURRENT_RATE_INTERVAL", 15*time.Minute, &errs),
 	}
 
-	// Optional, unlike TENANT_SECRET_ENCRYPTION_KEY — self-custody has no
-	// HTTP routes wired yet (see internal/treasury package doc), so a
-	// deployment that never sets this simply can't call LoadHDWalletSeed,
-	// not a startup failure. Validated the same way when present, though:
-	// a malformed key here is exactly as dangerous as a malformed tenant
-	// key, just not yet load-bearing for every deployment.
-	hdWalletSeedEncryptionKeyHex := stringOrDefault(source, "HD_WALLET_SEED_ENCRYPTION_KEY", "")
+	// Optional: without them HD (self-custody) wallets stay off. Same names
+	// and format as v1; HD_WALLET_SEED_ENCRYPTION_KEY is the older v2 name
+	// for the key, still read as a fallback.
+	hdWalletSeedEncryptionKeyHex := stringOrDefault(source, "HD_SEED_ENCRYPTION_KEY", "")
+	if hdWalletSeedEncryptionKeyHex == "" {
+		hdWalletSeedEncryptionKeyHex = stringOrDefault(source, "HD_WALLET_SEED_ENCRYPTION_KEY", "")
+	}
 	var hdWalletSeedEncryptionKey []byte
 	if hdWalletSeedEncryptionKeyHex != "" {
 		key, err := hex.DecodeString(hdWalletSeedEncryptionKeyHex)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("HD_WALLET_SEED_ENCRYPTION_KEY: invalid hex: %v", err))
+			errs = append(errs, fmt.Sprintf("HD_SEED_ENCRYPTION_KEY: invalid hex: %v", err))
 		} else if len(key) != 32 {
-			errs = append(errs, fmt.Sprintf("HD_WALLET_SEED_ENCRYPTION_KEY: must decode to 32 bytes, got %d", len(key)))
+			errs = append(errs, fmt.Sprintf("HD_SEED_ENCRYPTION_KEY: must decode to 32 bytes, got %d", len(key)))
 		} else {
 			hdWalletSeedEncryptionKey = key
 		}
+	}
+	hdSeedPhraseEncrypted := strings.TrimSpace(stringOrDefault(source, "HD_SEED_PHRASE_ENCRYPTED", ""))
+	if hdSeedPhraseEncrypted != "" && hdWalletSeedEncryptionKeyHex == "" {
+		errs = append(errs, "HD_SEED_PHRASE_ENCRYPTED is set but HD_SEED_ENCRYPTION_KEY is not")
 	}
 
 	treasury := TreasuryConfig{
 		Busha:                     loadCollectionProviderConfig(source, "BUSHA_TREASURY"),
 		HDWalletSeedEncryptionKey: hdWalletSeedEncryptionKey,
+		HDSeedPhraseEncrypted:     hdSeedPhraseEncrypted,
 		Bitcoin:                   loadChainConfig(source, "BITCOIN", 2),
 		Ethereum:                  loadChainConfig(source, "ETHEREUM", 12),
 		BSC:                       loadChainConfig(source, "BSC", 15),
 		Tron:                      loadChainConfig(source, "TRON", 19),
 		Watcher: WatcherConfig{
 			PollInterval: durationOrDefault(source, "WATCHER_POLL_INTERVAL", 30*time.Second, &errs),
+			MaxWatchAge:  durationOrDefault(source, "WATCHER_MAX_WATCH_AGE", 24*time.Hour, &errs),
 		},
 		Sweep: SweepConfig{
+			Enabled:                boolOrDefault(source, "SWEEPER_ENABLED", false),
+			PollInterval:           durationOrDefault(source, "SWEEP_POLL_INTERVAL", time.Minute, &errs),
+			MaxAttempts:            intOrDefault(source, "SWEEP_MAX_ATTEMPTS", 5, &errs),
+			RetryDelay:             durationOrDefault(source, "SWEEP_RETRY_DELAY", 10*time.Minute, &errs),
+			TronGRPCEndpoint:       strings.TrimSpace(stringOrDefault(source, "TRON_GRPC_ENDPOINT", "")),
+			TronGRPCTLS:            boolOrDefault(source, "TRON_GRPC_TLS", false),
 			StableBalanceThreshold: stringOrDefault(source, "SWEEP_STABLE_BALANCE_THRESHOLD", "1000"),
 			StableTimeBackstop:     durationOrDefault(source, "SWEEP_STABLE_TIME_BACKSTOP", 6*time.Hour, &errs),
 		},
@@ -498,11 +553,11 @@ func Load(source Source) (*Config, error) {
 	}
 
 	settlement := SettlementConfig{
-		CNGN:                     loadSettlementProviderConfig(source, "CNGN_SETTLEMENT"),
-		Flutterwave:              loadSettlementProviderConfig(source, "FLUTTERWAVE_SETTLEMENT"),
-		Paystack:                 loadSettlementProviderConfig(source, "PAYSTACK_SETTLEMENT"),
-		Monnify:                  loadSettlementProviderConfig(source, "MONNIFY_SETTLEMENT"),
-		HydrogenPay:              loadSettlementProviderConfig(source, "HYDROGENPAY_SETTLEMENT"),
+		CNGN:        loadSettlementProviderConfig(source, "CNGN_SETTLEMENT"),
+		Flutterwave: loadSettlementProviderConfig(source, "FLUTTERWAVE_SETTLEMENT"),
+		Paystack:    loadSettlementProviderConfig(source, "PAYSTACK_SETTLEMENT"),
+		Monnify:     loadSettlementProviderConfig(source, "MONNIFY_SETTLEMENT"),
+		HydrogenPay: loadSettlementProviderConfig(source, "HYDROGENPAY_SETTLEMENT"),
 		Hyparrow: HyparrowConfig{
 			Enabled:          boolOrDefault(source, "HYPARROW_ENABLED", false),
 			BaseURL:          stringOrDefault(source, "HYPARROW_BASE_URL", "https://sandbox.hyparrow.cloud/api/v1"),
@@ -522,7 +577,21 @@ func Load(source Source) (*Config, error) {
 			WebhookSecret: stringOrDefault(source, "TELEGRAM_WEBHOOK_SECRET", ""),
 			APIURL:        stringOrDefault(source, "TELEGRAM_API_URL", "https://api.telegram.org"),
 		},
-		DispatchPollInterval:    durationOrDefault(source, "SETTLEMENT_DISPATCH_POLL_INTERVAL", 3*time.Second, &errs),
+		WhatsApp: WhatsAppConfig{
+			SettlementEnabled:   boolOrDefault(source, "WHATSAPP_SETTLEMENT_ENABLED", false),
+			PhoneNumberID:       stringOrDefault(source, "WHATSAPP_PHONE_NUMBER_ID", ""),
+			AccessToken:         stringOrDefault(source, "WHATSAPP_ACCESS_TOKEN", ""),
+			GraphVersion:        stringOrDefault(source, "WHATSAPP_GRAPH_VERSION", "v21.0"),
+			BaseURL:             stringOrDefault(source, "WHATSAPP_GRAPH_BASE_URL", "https://graph.facebook.com"),
+			TemplateName:        stringOrDefault(source, "WHATSAPP_SETTLEMENT_TEMPLATE_NAME", "merchant_settlement"),
+			TemplateLang:        stringOrDefault(source, "WHATSAPP_SETTLEMENT_TEMPLATE_LANG", "en"),
+			AppSecret:           stringOrDefault(source, "WHATSAPP_APP_SECRET", ""),
+			WebhookVerifyToken:  stringOrDefault(source, "WHATSAPP_WEBHOOK_VERIFY_TOKEN", ""),
+			ProfitAccountBank:   stringOrDefault(source, "PROFIT_ACCOUNT_BANK", ""),
+			ProfitAccountNumber: stringOrDefault(source, "PROFIT_ACCOUNT_NUMBER", ""),
+			ProfitAccountName:   stringOrDefault(source, "PROFIT_ACCOUNT_NAME", ""),
+		},
+		DispatchPollInterval:     durationOrDefault(source, "SETTLEMENT_DISPATCH_POLL_INTERVAL", 3*time.Second, &errs),
 		TimeoutCheckPollInterval: durationOrDefault(source, "SETTLEMENT_TIMEOUT_CHECK_POLL_INTERVAL", 60*time.Second, &errs),
 	}
 

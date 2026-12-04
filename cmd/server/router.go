@@ -66,6 +66,12 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	protected.With(gateway.RequirePermission(gateway.PermissionSessionsWrite)).Post("/sessions", sh.createSession)
 	protected.With(gateway.RequirePermission(gateway.PermissionSessionsRead)).Get("/sessions/{sessionID}", sh.getSession)
 
+	// Tenant payout: for a session whose crypto the tenant collected, what
+	// it owes (the recipient's payout, our share) and its report of it.
+	tph := &tenantPayoutHandlers{settlement: stores.settlement}
+	protected.With(gateway.RequirePermission(gateway.PermissionSessionsRead)).Get("/sessions/{sessionID}/payout", tph.get)
+	protected.With(gateway.RequirePermission(gateway.PermissionSessionsWrite)).Post("/sessions/{sessionID}/payout", tph.report)
+
 	// KYC as a service. Explicit permission only: an unscoped key doesn't
 	// get it, since every call is billed by the provider.
 	kh := &kycHandlers{kyc: stores.kyc}
@@ -75,6 +81,8 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	bh := &adminBrowseHandlers{tenant: stores.tenant, corridor: stores.corridor, session: stores.session, admin: stores.admin, requestAudit: stores.audit}
 	sth := &settlementHandlers{settlement: stores.settlement}
 	th := &treasuryHandlers{treasury: stores.treasury}
+	mch := &merchantCollectionHandlers{treasury: stores.treasury}
+	hdw := &hdWalletHandlers{treasury: stores.treasury, admin: stores.admin}
 	nh := &notificationHandlers{notification: stores.notification}
 	lh := &ledgerHandlers{ledger: stores.ledger}
 	rh := &rateHandlers{rate: stores.rate, corridor: stores.corridor}
@@ -150,6 +158,12 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	// against the setWebhook secret_token plus the configured ops chat ID.
 	r.With(webhookLimit).Post("/webhooks/telegram", sth.handleTelegramWebhook)
 
+	// Merchants' WhatsApp replies to settlement instructions (forwarded to
+	// Telegram) — same unauthenticated tier, verified with Meta's
+	// X-Hub-Signature-256; the GET is Meta's one-time URL check.
+	r.With(webhookLimit).Get("/webhooks/whatsapp", sth.verifyWhatsAppWebhook)
+	r.With(webhookLimit).Post("/webhooks/whatsapp", sth.handleWhatsAppWebhook)
+
 	// Same unauthenticated, self-verified tier as the settlement webhook
 	// above — self-custody deposit detection already runs via watcher
 	// polling (treasury/watcher.go), so this is only Busha's partner-
@@ -183,14 +197,28 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Patch("/crypto/assets/{code}", cc.updateAsset)
 		admin.Delete("/crypto/assets/{code}", cc.deleteAsset)
 
+		// Per-currency rate settings: spread and Quidax failure alert emails.
+		rsh := &rateSettingsHandlers{rate: stores.rate, admin: stores.admin}
+		admin.Get("/rates/settings", rsh.list)
+		admin.Get("/rates/{fiat}/settings", rsh.get)
+		admin.Patch("/rates/{fiat}/settings", rsh.update)
+
 		admin.Post("/corridors", ch.createCorridor)
 		admin.Patch("/corridors/{corridorID}", ch.updateCorridor)
 		admin.Delete("/corridors/{corridorID}", ch.deleteCorridor)
 		admin.Put("/corridors/{corridorID}/providers", ch.replaceProviders)
 		admin.Post("/tenants/{tenantID}/webhook", h.setWebhookURL)
 		admin.Post("/sessions/{sessionID}/resolve", h.resolveSessionHold)
+		admin.Post("/sessions/{sessionID}/deposit-review", h.resolveDepositReview)
 		admin.Get("/settlements", sth.listSettlements)
 		admin.Post("/settlements/{settlementID}/retry", sth.retrySettlement)
+		admin.Post("/settlements/{settlementID}/complete", sth.completeSettlement)
+		admin.Get("/tenants/{tenantID}/merchant-collection", mch.get)
+		admin.Put("/tenants/{tenantID}/merchant-collection", mch.update)
+		admin.Get("/hd-wallet", hdw.platform)
+		admin.Get("/tenants/{tenantID}/hd-parent", hdw.getParent)
+		admin.Put("/tenants/{tenantID}/hd-parent", hdw.setParent)
+		admin.Delete("/tenants/{tenantID}/hd-parent", hdw.clearParent)
 		admin.Post("/settlements/reversals/{reversalID}/resolve", sth.resolveReversal)
 		admin.Get("/notifications/deliveries", nh.listDeliveries)
 		admin.Post("/notifications/deliveries/{deliveryID}/retry", nh.retryDelivery)

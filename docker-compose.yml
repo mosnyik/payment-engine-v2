@@ -1,4 +1,4 @@
-# Both services use the Linux VPS network to reach host PostgreSQL.
+# Every service uses the Linux VPS network to reach host PostgreSQL.
 services:
   payment-engine-v2:
     build:
@@ -7,6 +7,21 @@ services:
     env_file:
       - .env
     network_mode: host
+
+  # The on-chain deposit watcher (cmd/watcher). Starts with the stack and
+  # restarts on its own (crash, reboot, deploy); it begins polling an address
+  # the moment the server issues it (Postgres LISTEN/NOTIFY) and stops once
+  # the deposit is confirmed or the address goes unpaid for
+  # WATCHER_MAX_WATCH_AGE (default 24h). Needs the chain settings in .env:
+  # BITCOIN_ENABLED/BITCOIN_API_URL, ETHEREUM_*, BSC_*, TRON_*.
+  deposit-watcher:
+    build:
+      context: .
+      dockerfile: cmd/watcher/Dockerfile
+    env_file:
+      - .env
+    network_mode: host
+    restart: unless-stopped
 
   ratefetcher:
     build:

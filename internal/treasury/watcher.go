@@ -45,6 +45,24 @@ type ChainTransaction struct {
 	// enough confirmations bury it. Always false for chains with no such
 	// pre-confirmation replacement mechanism (see pollOnce's use of it).
 	IsRBF bool
+
+	// BlockTime is when the transaction was mined; zero while it is still
+	// unmined. The payment-window rule (deposit_matching.go) only accepts a
+	// transaction mined after its reservation was made, so an unmined one
+	// is matched on SeenAt instead.
+	BlockTime time.Time
+
+	// SeenAt is when the watcher first saw this transaction at the address
+	// (treasury_tx_sightings) — filled in by pollOnce, not by the chain
+	// clients. It stands in for BlockTime in the payment-window rule while
+	// the transaction is unmined.
+	SeenAt time.Time
+
+	// Inputs are the outputs this transaction spends — Bitcoin only. Kept
+	// in the deposit's stored payload so a replace-by-fee replacement
+	// (another transaction spending one of them) can be detected after the
+	// original disappears (rbf_review.go).
+	Inputs []TxInput `json:",omitempty"`
 }
 
 // dustThreshold is the minimum deposit amount per chain pollOnce will act
@@ -67,24 +85,32 @@ type chainWatcherClient interface {
 	TipHeight(ctx context.Context) (int64, error)
 }
 
-// Watcher polls currently-open self-custody reservations for deposits —
-// on-demand, like v1 (only open reservations are polled, never a global
-// chain scan), not a global chain scan. Ticker-driven.
+// Watcher polls currently-open self-custody and tenant-provided
+// reservations for deposits — on-demand, like v1 (only addresses we've
+// issued are polled, never a global chain scan). Ticker-driven, and woken
+// immediately when a new address is issued (Wake, ListenForNewReservations).
+// Runs in its own process (cmd/watcher).
 type Watcher struct {
-	store            *Store
-	pollInterval     time.Duration
+	store        *Store
+	pollInterval time.Duration
+	// maxWatchAge: an address with no payment seen this long after it was
+	// issued is no longer polled (zero: no limit).
+	maxWatchAge time.Duration
+	// wake triggers an immediate poll (buffered 1: wakes coalesce).
+	wake             chan struct{}
 	clients          map[wallet.Chain]chainWatcherClient
 	minConfirmations map[wallet.Chain]int
-	// sweeper is optional — when set, a volatile-asset deposit triggers an
-	// immediate sweep as soon as it's confirmed (see pollOnce). Stable
-	// assets never sweep from here; they're picked up by
-	// Sweeper.RunBatchSweep on its own schedule.
+	// opsAlerter, when set, pages ops when a matched Bitcoin deposit is
+	// replaced by fee (rbf_review.go). Optional, best-effort.
+	opsAlerter OpsAlerter
+	// sweeper is optional — when set, a confirmed deposit at one of our
+	// addresses wakes it (see recordDeposit), so volatile assets sweep
+	// right away instead of on the sweeper's next tick.
 	sweeper *Sweeper
 }
 
-// SetSweeper wires immediate-sweep-on-confirmation for volatile assets.
-// Optional — a Watcher with no Sweeper set just tracks deposit state and
-// never sweeps, same as before this existed.
+// SetSweeper wires the wake-on-confirmation. Optional — without it the
+// sweeper (if running) still finds the deposit on its next tick.
 func (w *Watcher) SetSweeper(s *Sweeper) {
 	w.sweeper = s
 }
@@ -112,24 +138,49 @@ func NewWatcher(store *Store, cfg WatcherConfig, chains map[wallet.Chain]ChainCo
 	return &Watcher{
 		store:            store,
 		pollInterval:     cfg.PollInterval,
+		maxWatchAge:      cfg.MaxWatchAge,
 		clients:          clients,
 		minConfirmations: minConfirmations,
+		wake:             make(chan struct{}, 1),
 	}
 }
 
-// Run polls on cfg.PollInterval until ctx is canceled. Intended to be
-// started as a background goroutine from cmd/server/main.go, the same way
-// rate.FetchJob.Run is.
+// Chains lists the chains this watcher has a client for (enabled in config).
+func (w *Watcher) Chains() []wallet.Chain {
+	out := make([]wallet.Chain, 0, len(w.clients))
+	for c := range w.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
+// Wake asks for a poll now instead of at the next tick — called when a new
+// address is issued. Never blocks; wakes that arrive during a poll coalesce
+// into one more poll.
+func (w *Watcher) Wake() {
+	if w.wake == nil {
+		return
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run polls once straight away, then every PollInterval and whenever Wake
+// is called, until ctx is canceled.
 func (w *Watcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
+	w.pollOnce(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.pollOnce(ctx)
+		case <-w.wake:
 		}
+		w.pollOnce(ctx)
 	}
 }
 
@@ -139,7 +190,7 @@ func (w *Watcher) Run(ctx context.Context) {
 // to the loop — matches rate's GetAllQuotes "a failing provider is
 // skipped, not fatal" precedent.
 func (w *Watcher) pollOnce(ctx context.Context) {
-	reservations, err := w.store.listOpenWatchableReservations(ctx)
+	reservations, err := w.store.listOpenWatchableReservations(ctx, w.maxWatchAge)
 	if err != nil {
 		log.Printf("treasury: watcher: list open reservations: %v", err)
 		return
@@ -170,76 +221,166 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 			continue
 		}
 
+		// Fake-token / wrong-asset and dust filtering happen first, so
+		// neither can ever be matched to a reservation.
+		eligible := make([]ChainTransaction, 0, len(txs))
 		for _, tx := range txs {
-			// Fake-token / wrong-asset filtering: only accept a transaction
-			// carrying exactly the asset this reservation was issued for.
-			// A client's own query already scopes token transfers to the
-			// real contract address (see usdtContractAddress above), but
-			// this reservation-level check also catches the case a
-			// contract-address filter can't: a depositor sending the
-			// address's *native* coin when the reservation expects a
-			// token (or vice versa) — a mismatch that would otherwise be
-			// recorded as a deposit of whatever asset the client happened
-			// to report.
+			// Only accept a transaction carrying exactly the asset this
+			// reservation was issued for. A client's own query already
+			// scopes token transfers to the real contract address (see
+			// usdtContractAddress above), but this reservation-level check
+			// also catches a depositor sending the address's *native* coin
+			// when the reservation expects a token (or vice versa).
 			if tx.CryptoAsset != r.CryptoAsset {
 				log.Printf("treasury: watcher: ignoring %s deposit %s to reservation %s (expected %s)", tx.CryptoAsset, tx.TxID, r.ID, r.CryptoAsset)
 				continue
 			}
-
 			if threshold, ok := dustThreshold[chain]; ok && tx.Amount.LessThan(threshold) {
 				log.Printf("treasury: watcher: ignoring dust deposit %s (%s %s) to reservation %s", tx.TxID, tx.Amount, tx.CryptoAsset, r.ID)
 				continue
 			}
+			eligible = append(eligible, tx)
+		}
 
-			requiredConfirmations := w.minConfirmations[chain]
-			if chain == wallet.Bitcoin && tx.IsRBF {
-				// An RBF-signaled transaction can still be replaced by a
-				// competing, fee-bumped one before enough blocks bury it —
-				// require extra confirmations before this is ever treated
-				// as settled, same floor v1 applied.
-				requiredConfirmations = max(requiredConfirmations, 3)
-			}
+		// First-seen times stand in for the block time of unmined
+		// transactions in the payment-window rule.
+		seen, err := w.store.recordSightings(ctx, r.CryptoNetwork, r.Address, eligible)
+		if err != nil {
+			log.Printf("treasury: watcher: record sightings for reservation %s: %v", r.ID, err)
+			continue
+		}
+		for i := range eligible {
+			eligible[i].SeenAt = seen[eligible[i].TxID]
+		}
 
-			status := "detected"
-			if tx.Confirmed {
-				confirmations := tip - tx.BlockHeight + 1
-				if int(confirmations) >= requiredConfirmations {
-					status = "confirmed"
+		// Once a reservation has its transaction it never switches to
+		// another one: only that same hash is followed to confirmation. If
+		// the explorer's index lags and the hash is missing from this
+		// listing, wait for the next poll rather than look elsewhere.
+		matched, err := w.store.currentDeposit(ctx, r.ID)
+		if err != nil {
+			log.Printf("treasury: watcher: load matched deposit for reservation %s: %v", r.ID, err)
+			continue
+		}
+		if matched != nil && matched.Status == "replaced" {
+			// Replaced by fee: wait for, or act on, the ops verdict.
+			w.followReplacedDeposit(ctx, chain, tip, r, matched, eligible)
+			continue
+		}
+		if matched != nil {
+			tx, ok := findTx(eligible, matched.TxRef)
+			if !ok {
+				// Either the explorer's index lags (wait), or an unmined
+				// Bitcoin payment was replaced by fee (rbf_review.go).
+				if !w.checkReplaced(ctx, chain, client, r, matched, eligible) {
+					log.Printf("treasury: watcher: matched tx %s for reservation %s not in %s listing yet; will recheck", matched.TxRef, r.ID, chain)
 				}
-			}
-			payload, _ := json.Marshal(tx)
-			if err := w.store.recordDepositTransition(ctx, r.ID, status, tx.Amount, tx.TxID, payload); err != nil {
-				log.Printf("treasury: watcher: record deposit %s: %v", tx.TxID, err)
 				continue
 			}
+			if _, err := w.recordDeposit(ctx, chain, tip, r, tx); err != nil {
+				log.Printf("treasury: watcher: record deposit %s: %v", tx.TxID, err)
+			}
+			continue
+		}
 
-			switch r.CustodyType {
-			case CustodyTypeSelf:
-				// Sweeping calls wallet.DerivePrivateKey — only ever safe
-				// for a self-custody reservation, never tenant-provided
-				// (we hold no key for those). This check is deliberate,
-				// not incidental: once tenant-provided rows started
-				// flowing through this same loop, an unconditional sweep
-				// trigger would have tried to derive a key for an address
-				// this package never derived.
-				if status == "confirmed" && w.sweeper != nil && !isStableAsset(tx.CryptoAsset) {
-					if err := w.sweeper.ExecuteSweep(ctx, r.ID); err != nil {
-						log.Printf("treasury: watcher: immediate sweep for reservation %s: %v", r.ID, err)
-					}
-				}
-			case CustodyTypeTenantProvided:
-				// No sweep, ever — monitoring + webhook confirmation only
-				// (the platform holds no key for a tenant-supplied
-				// wallet). Notify on both a fresh detection and a
-				// confirmation.
-				if w.store.tenantWebhooks != nil {
-					if err := w.store.notifyTenant(ctx, r.TenantID, "deposit."+status, r, tx); err != nil {
-						log.Printf("treasury: watcher: notify tenant for reservation %s: %v", r.ID, err)
-					}
-				}
+		// No transaction yet: take the best one inside the payment window
+		// (mined, or first seen in the mempool, after the reservation) that
+		// no other reservation has claimed.
+		var inWindow []ChainTransaction
+		for _, tx := range eligible {
+			if withinPaymentWindow(tx, r.ReservedAt) {
+				inWindow = append(inWindow, tx)
+			}
+		}
+		if len(inWindow) == 0 {
+			continue
+		}
+		claimedElsewhere, err := w.store.claimedTxRefs(ctx, r.CryptoNetwork, inWindow)
+		if err != nil {
+			log.Printf("treasury: watcher: load claimed txs for reservation %s: %v", r.ID, err)
+			continue
+		}
+		var candidates []ChainTransaction
+		for _, tx := range inWindow {
+			if !claimedElsewhere[tx.TxID] {
+				candidates = append(candidates, tx)
+			}
+		}
+		for _, tx := range rankDepositCandidates(candidates, r.ExpectedAmount) {
+			claimed, err := w.recordDeposit(ctx, chain, tip, r, tx)
+			if err != nil {
+				log.Printf("treasury: watcher: record deposit %s: %v", tx.TxID, err)
+				break
+			}
+			if claimed {
+				break
+			}
+			// Lost a race to another reservation for this tx; try the next.
+		}
+	}
+}
+
+// recordDeposit claims tx for reservation r (or advances it toward
+// confirmed when r already owns it), then runs the custody-specific
+// follow-up: an immediate sweep for confirmed volatile self-custody
+// deposits, a tenant webhook for tenant-provided ones. claimed is false
+// when another reservation already owns tx — nothing is written or sent.
+func (w *Watcher) recordDeposit(ctx context.Context, chain wallet.Chain, tip int64, r AddressReservation, tx ChainTransaction) (bool, error) {
+	requiredConfirmations := w.minConfirmations[chain]
+	if chain == wallet.Bitcoin && tx.IsRBF {
+		// An RBF-signaled transaction can still be replaced by a
+		// competing, fee-bumped one before enough blocks bury it —
+		// require extra confirmations before this is ever treated as
+		// settled, same floor v1 applied.
+		requiredConfirmations = max(requiredConfirmations, 3)
+	}
+
+	status := "detected"
+	if tx.Confirmed {
+		confirmations := tip - tx.BlockHeight + 1
+		if int(confirmations) >= requiredConfirmations {
+			status = "confirmed"
+		}
+	}
+	var blockTime *time.Time
+	if !tx.BlockTime.IsZero() {
+		bt := tx.BlockTime
+		blockTime = &bt
+	}
+	payload, _ := json.Marshal(tx)
+	claimed, err := w.store.claimDepositTransition(ctx, r.ID, status, tx.Amount, tx.TxID, blockTime, payload)
+	if err != nil || !claimed {
+		return claimed, err
+	}
+
+	switch r.CustodyType {
+	case CustodyTypeSelf:
+		// Our own address: wake the sweeper, which decides whether this
+		// one is due (volatile assets at once, stable ones batched) — never
+		// for tenant-provided wallets, we hold no key for those.
+		if status == "confirmed" && w.sweeper != nil {
+			w.sweeper.Wake()
+		}
+	case CustodyTypeTenantProvided:
+		// No sweep, ever — monitoring + webhook confirmation only (the
+		// platform holds no key for a tenant-supplied wallet). Notify on
+		// both a fresh detection and a confirmation.
+		if w.store.tenantWebhooks != nil {
+			if err := w.store.notifyTenant(ctx, r.TenantID, "deposit."+status, r, tx); err != nil {
+				log.Printf("treasury: watcher: notify tenant for reservation %s: %v", r.ID, err)
 			}
 		}
 	}
+	return true, nil
+}
+
+func findTx(txs []ChainTransaction, txID string) (ChainTransaction, bool) {
+	for _, tx := range txs {
+		if tx.TxID == txID {
+			return tx, true
+		}
+	}
+	return ChainTransaction{}, false
 }
 
 // listOpenWatchableReservations returns every reservation the watcher
@@ -247,12 +388,25 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 // it) and tenant-provided (we monitor it, we never sweep it — see
 // pollOnce's custody-type switch). Busha (partner_custodied) is excluded
 // — it's webhook-driven from Busha's side, never polled by us.
-func (s *Store) listOpenWatchableReservations(ctx context.Context) ([]AddressReservation, error) {
+//
+// Watching starts when the address is issued and stops once its deposit is
+// confirmed (a reservation only ever follows its one matched transaction),
+// or — when maxAge is set — once maxAge has passed with no payment seen at
+// all, so abandoned sessions don't poll explorers forever. A payment
+// already detected (or under replace-by-fee review) is followed to the end
+// however long it takes.
+func (s *Store) listOpenWatchableReservations(ctx context.Context, maxAge time.Duration) ([]AddressReservation, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		        address, address_tag, provider_reference, status, reserved_at, released_at
-		 FROM treasury_address_reservations
-		 WHERE status = 'reserved' AND custody_type IN ('self_custody', 'tenant_provided')`,
+		`SELECT r.id, r.tenant_id, r.corridor_id, r.provider_name, r.custody_type, r.crypto_asset, r.crypto_network,
+		        r.address, r.address_tag, r.provider_reference, r.status, r.reserved_at, r.released_at, r.expected_amount
+		 FROM treasury_address_reservations r
+		 WHERE r.status = 'reserved' AND r.custody_type IN ('self_custody', 'tenant_provided')
+		   AND NOT EXISTS (SELECT 1 FROM treasury_deposits d WHERE d.reservation_id = r.id AND d.status = 'confirmed')
+		   AND ($1::bigint = 0
+		        OR r.reserved_at > now() - make_interval(secs => $1::bigint)
+		        OR EXISTS (SELECT 1 FROM treasury_deposits d WHERE d.reservation_id = r.id AND d.status IN ('detected', 'replaced')))
+		 ORDER BY r.reserved_at`,
+		int64(maxAge/time.Second),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: list open watchable reservations: %w", err)
@@ -264,7 +418,7 @@ func (s *Store) listOpenWatchableReservations(ctx context.Context) ([]AddressRes
 		var r AddressReservation
 		var custodyType string
 		if err := rows.Scan(&r.ID, &r.TenantID, &r.CorridorID, &r.ProviderName, &custodyType, &r.CryptoAsset, &r.CryptoNetwork,
-			&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt); err != nil {
+			&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt, &r.ExpectedAmount); err != nil {
 			return nil, fmt.Errorf("treasury: scan reservation: %w", err)
 		}
 		r.CustodyType = CustodyType(custodyType)
@@ -288,8 +442,11 @@ type blockstreamTx struct {
 	Status struct {
 		Confirmed   bool  `json:"confirmed"`
 		BlockHeight int64 `json:"block_height"`
+		BlockTime   int64 `json:"block_time"` // unix seconds; absent while unconfirmed
 	} `json:"status"`
 	Vin []struct {
+		TxID string `json:"txid"`
+		Vout uint32 `json:"vout"`
 		// Sequence below 0xFFFFFFFE (BIP125) signals this input opts into
 		// replace-by-fee — see isRBFEnabled below.
 		Sequence uint32 `json:"sequence"`
@@ -340,9 +497,39 @@ func (c *blockstreamClient) ListIncomingTransactions(ctx context.Context, addres
 			Confirmed:   tx.Status.Confirmed,
 			BlockHeight: tx.Status.BlockHeight,
 			IsRBF:       tx.isRBFEnabled(),
+			BlockTime:   unixSecondsOrZero(tx.Status.BlockTime),
+			Inputs:      tx.inputs(),
 		})
 	}
 	return out, nil
+}
+
+func (tx blockstreamTx) inputs() []TxInput {
+	out := make([]TxInput, 0, len(tx.Vin))
+	for _, vin := range tx.Vin {
+		if vin.TxID == "" {
+			continue
+		}
+		out = append(out, TxInput{TxID: vin.TxID, Vout: vin.Vout})
+	}
+	return out
+}
+
+// SpentBy reports which transaction spends output vout of txid, if any —
+// Esplora's /tx/{txid}/outspend/{vout}, mempool included.
+func (c *blockstreamClient) SpentBy(ctx context.Context, txid string, vout uint32) (string, bool, error) {
+	body, err := c.get(ctx, fmt.Sprintf("/tx/%s/outspend/%d", txid, vout))
+	if err != nil {
+		return "", false, err
+	}
+	var out struct {
+		Spent bool   `json:"spent"`
+		TxID  string `json:"txid"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", false, fmt.Errorf("treasury: parse blockstream outspend response: %w", err)
+	}
+	return out.TxID, out.Spent, nil
 }
 
 type blockstreamUTXO struct {
@@ -431,6 +618,7 @@ type etherscanNativeTx struct {
 	To          string `json:"to"`
 	Value       string `json:"value"` // wei, decimal string
 	BlockNumber string `json:"blockNumber"`
+	TimeStamp   string `json:"timeStamp"` // unix seconds
 	IsError     string `json:"isError"`
 }
 
@@ -447,6 +635,7 @@ type etherscanTokenTx struct {
 	TokenSymbol     string `json:"tokenSymbol"`
 	TokenDecimal    string `json:"tokenDecimal"`
 	BlockNumber     string `json:"blockNumber"`
+	TimeStamp       string `json:"timeStamp"` // unix seconds
 }
 
 func (c *etherscanClient) baseURL() string {
@@ -478,7 +667,11 @@ func (c *etherscanClient) ListIncomingTransactions(ctx context.Context, address 
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ChainTransaction{TxID: tx.Hash, CryptoAsset: nativeSymbol, Amount: amount, Confirmed: true, BlockHeight: blockHeight})
+		blockTime, err := parseUnixSeconds(tx.TimeStamp)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ChainTransaction{TxID: tx.Hash, CryptoAsset: nativeSymbol, Amount: amount, Confirmed: true, BlockHeight: blockHeight, BlockTime: blockTime})
 	}
 
 	contract, ok := usdtContractAddress[c.chain]
@@ -501,7 +694,11 @@ func (c *etherscanClient) ListIncomingTransactions(ctx context.Context, address 
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, ChainTransaction{TxID: tx.Hash, CryptoAsset: tx.TokenSymbol, Amount: amount, Confirmed: true, BlockHeight: blockHeight})
+			blockTime, err := parseUnixSeconds(tx.TimeStamp)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ChainTransaction{TxID: tx.Hash, CryptoAsset: tx.TokenSymbol, Amount: amount, Confirmed: true, BlockHeight: blockHeight, BlockTime: blockTime})
 		}
 	}
 
@@ -510,6 +707,26 @@ func (c *etherscanClient) ListIncomingTransactions(ctx context.Context, address 
 	// Confirmed is set true above since txlist/tokentx don't return
 	// pending transactions the way a mempool feed would.
 	return out, nil
+}
+
+// parseUnixSeconds parses an explorer's decimal unix-seconds string. An
+// empty string yields the zero time (treated as unmined by the matcher).
+func parseUnixSeconds(v string) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("treasury: parse timestamp %q: %w", v, err)
+	}
+	return unixSecondsOrZero(secs), nil
+}
+
+func unixSecondsOrZero(secs int64) time.Time {
+	if secs <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(secs, 0).UTC()
 }
 
 func parseWeiAndBlock(valueStr, blockNumberStr string, decimals int32) (decimal.Decimal, int64, error) {
@@ -702,9 +919,17 @@ func (c *tronGridWatcherClient) ListIncomingTransactions(ctx context.Context, ad
 			Amount:      amount,
 			Confirmed:   true, // TronGrid's confirmed-transactions index only lists finalized txs
 			BlockHeight: 0,    // not returned by this endpoint; Tron's ~3s block time and this system's min-confirmation policy mean this is a known gap — TODO alongside native TRX support
+			BlockTime:   unixMillisOrZero(tx.BlockTimestamp),
 		})
 	}
 	return out, nil
+}
+
+func unixMillisOrZero(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
 }
 
 // NativeBalance returns address's TRX balance, for sweep.go's gas

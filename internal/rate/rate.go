@@ -31,11 +31,11 @@ var (
 // (providers.go) so the string can't drift between the two.
 const ProviderCoinMarketCap = "coinmarketcap"
 
-// slippageBuffer is subtracted from the selected quote before locking (see
-// ARCHITECTURE.md §7). Not an operational config knob like the tunables in
-// platform/config — it's a fixed design decision, not something ops vary
-// per environment.
-var slippageBuffer = decimal.NewFromFloat(0.01)
+// ProviderQuidax names the provider_rates rows cmd/ratefetcher writes from
+// Quidax's usdt<fiat> ticker sell price — the primary rate source.
+// ProviderCoinMarketCap rows are now only written while Quidax is failing,
+// and deleted again on Quidax's next success (see DeleteProviderRate).
+const ProviderQuidax = "quidax"
 
 // DefaultLockTTL matches v1's default. Callers (Phase 5's session module)
 // may pass a different ttl to LockRate per corridor/session policy.
@@ -55,9 +55,13 @@ type Lock struct {
 	ID            uuid.UUID
 	CryptoAsset   string
 	FiatCurrency  string
-	Rate          decimal.Decimal // fiat per USD, post-slippage
+	Rate          decimal.Decimal // fiat per USD, post-spread
 	AssetPriceUSD decimal.Decimal // crypto per USD
 	Provider      string          // which provider's quote was selected
+	// SpreadPercent is the spread Rate was priced with (rate_settings at
+	// lock time). Invalid for locks made before spreads were configurable
+	// — those all used a fixed 1%.
+	SpreadPercent decimal.NullDecimal
 	LockedAt      time.Time
 	ExpiresAt     time.Time
 }
@@ -114,6 +118,7 @@ func New(pool *db.Pool, cfg Config) *Store {
 			newBushaProvider(pool, cfg.Busha),
 			newLiquidRampProvider(pool, cfg.LiquidRamp),
 			newAnchorProvider(pool, cfg.Anchor),
+			&readOnlyProvider{name: ProviderQuidax, pool: pool},
 			&readOnlyProvider{name: ProviderCoinMarketCap, pool: pool},
 		},
 	}
@@ -167,9 +172,11 @@ func (s *Store) SetSystemRate(ctx context.Context, fiatCurrency string, currentR
 // app start and the job's first tick, self-resolving within one interval;
 // deliberately not a trigger for a live fallback computation here, since
 // the persisted value is meant to be the single source of truth every
-// caller (this and the public rate endpoint) agrees on.
+// caller (this and the public rate endpoint) agrees on. The locked rate is
+// GetQuotedRate's — the current rate minus the currency's configured spread
+// (rate_settings, settings.go) — so it always matches what GET /rate quotes.
 func (s *Store) LockRate(ctx context.Context, cryptoAsset, fiatCurrency string, ttl time.Duration) (*Lock, error) {
-	current, err := s.GetCurrentRate(ctx, fiatCurrency)
+	quoted, err := s.GetQuotedRate(ctx, fiatCurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -178,27 +185,25 @@ func (s *Store) LockRate(ctx context.Context, cryptoAsset, fiatCurrency string, 
 		return nil, err
 	}
 
-	adjustment := slippageBuffer.Mul(current.Rate)
-	adjustedRate := current.Rate.Sub(adjustment)
-
 	now := time.Now()
 	lock := &Lock{
 		CryptoAsset:   cryptoAsset,
 		FiatCurrency:  fiatCurrency,
-		Rate:          adjustedRate,
+		Rate:          quoted.Rate,
 		AssetPriceUSD: assetPrice,
-		Provider:      current.Provider,
+		Provider:      quoted.Provider,
+		SpreadPercent: decimal.NewNullDecimal(quoted.SpreadPercent),
 		LockedAt:      now,
 		ExpiresAt:     now.Add(ttl),
 	}
 
 	err = s.pool.QueryRow(ctx,
 		`INSERT INTO rate_locks
-		   (crypto_asset, fiat_currency, rate, asset_price_usd, provider, locked_at, expires_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		   (crypto_asset, fiat_currency, rate, asset_price_usd, provider, spread_percent, locked_at, expires_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 RETURNING id`,
 		lock.CryptoAsset, lock.FiatCurrency, lock.Rate, lock.AssetPriceUSD,
-		lock.Provider, lock.LockedAt, lock.ExpiresAt,
+		lock.Provider, lock.SpreadPercent, lock.LockedAt, lock.ExpiresAt,
 	).Scan(&lock.ID)
 	if err != nil {
 		return nil, fmt.Errorf("rate: persist lock: %w", err)
@@ -211,10 +216,10 @@ func (s *Store) GetLock(ctx context.Context, id uuid.UUID) (*Lock, error) {
 	var l Lock
 	l.ID = id
 	err := s.pool.QueryRow(ctx,
-		`SELECT crypto_asset, fiat_currency, rate, asset_price_usd, provider, locked_at, expires_at
+		`SELECT crypto_asset, fiat_currency, rate, asset_price_usd, provider, spread_percent, locked_at, expires_at
 		 FROM rate_locks WHERE id = $1`,
 		id,
-	).Scan(&l.CryptoAsset, &l.FiatCurrency, &l.Rate, &l.AssetPriceUSD, &l.Provider, &l.LockedAt, &l.ExpiresAt)
+	).Scan(&l.CryptoAsset, &l.FiatCurrency, &l.Rate, &l.AssetPriceUSD, &l.Provider, &l.SpreadPercent, &l.LockedAt, &l.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrLockNotFound
 	}
@@ -246,6 +251,22 @@ func UpsertProviderRate(ctx context.Context, pool *db.Pool, quote Quote, fiatCur
 	)
 	if err != nil {
 		return fmt.Errorf("rate: upsert provider rate: %w", err)
+	}
+	return nil
+}
+
+// DeleteProviderRate removes one provider's cached row for fiatCurrency.
+// cmd/ratefetcher calls it for ProviderCoinMarketCap once Quidax succeeds
+// again: GetBestQuote picks the lowest fresh quote, so a leftover fallback
+// row would otherwise keep competing with (and could undercut) the Quidax
+// rate for up to maxStaleAge after Quidax recovers.
+func DeleteProviderRate(ctx context.Context, pool *db.Pool, provider, fiatCurrency string) error {
+	_, err := pool.Exec(ctx,
+		`DELETE FROM provider_rates WHERE provider = $1 AND fiat_currency = $2`,
+		provider, fiatCurrency,
+	)
+	if err != nil {
+		return fmt.Errorf("rate: delete provider rate: %w", err)
 	}
 	return nil
 }

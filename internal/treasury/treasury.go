@@ -49,6 +49,14 @@ type AddressReservation struct {
 	Status            string
 	ReservedAt        time.Time
 	ReleasedAt        *time.Time
+	// ExpectedAmount is the crypto amount the session asked the depositor
+	// to send — what the watcher ranks candidate transactions against.
+	// nil when the reservation was made without a quote.
+	ExpectedAmount *decimal.Decimal
+	// CollectionMode is who ends up with the crypto — platform, merchant
+	// or tenant (set by ReserveAddress; not stored on the reservation —
+	// sessions keep it).
+	CollectionMode string
 }
 
 // DepositInstructions is the caller-facing shape returned by
@@ -64,6 +72,10 @@ type DepositInstructions struct {
 	AddressTag    string     `json:"address_tag,omitempty"`
 	Amount        string     `json:"amount"`
 	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	// CollectionMode: CollectionModeMerchant or CollectionModeTenant when
+	// the crypto goes to the tenant (we never pay the fiat), else
+	// CollectionModePlatform. Not part of the stored instructions.
+	CollectionMode string `json:"-"`
 }
 
 // Deposit is the webhook-driven state of one deposit against a
@@ -126,12 +138,19 @@ type ChainConfig struct {
 // WatcherConfig mirrors config.WatcherConfig — see watcher.go.
 type WatcherConfig struct {
 	PollInterval time.Duration
+	// MaxWatchAge stops polling an address this long after it was issued
+	// if no payment has been seen at it. Zero means no limit.
+	MaxWatchAge time.Duration
 }
 
 // SweepConfig mirrors config.SweepConfig — see sweep.go.
 type SweepConfig struct {
 	StableBalanceThreshold decimal.Decimal
 	StableTimeBackstop     time.Duration
+	// MaxAttempts caps how often a failed sweep is retried before ops are
+	// paged (default 5); RetryDelay is the wait after a failure (default 10m).
+	MaxAttempts int
+	RetryDelay  time.Duration
 }
 
 type Store struct {
@@ -144,6 +163,9 @@ type Store struct {
 	// nil until then — the self-custody provider stays disabled (see
 	// selfCustodyProvider.IsEnabled) until a seed has been loaded.
 	seed *wallet.Seed
+	// hd holds the key that decrypts tenant parent mnemonics and the
+	// decrypted parents themselves (see hd_parent.go).
+	hd hdState
 
 	// tenantWebhooks resolves a tenant's webhook URL/signing secret for
 	// tenant-custom-wallet deposit notifications (see tenant_notify.go).
@@ -165,6 +187,13 @@ type Store struct {
 // Optional — nil-safe, see the bus field's doc comment.
 func (s *Store) SetEventBus(bus *eventbus.Bus) {
 	s.bus = bus
+}
+
+// RegisterCollectionProvider adds (or replaces) a collection adapter under
+// its Name, for corridors to bind. Call before the Store is in use — the
+// map isn't guarded. The built-in adapters are registered by New.
+func (s *Store) RegisterCollectionProvider(p CollectionProvider) {
+	s.providers[p.Name()] = p
 }
 
 // HasProvider reports whether name is a registered collection adapter
@@ -225,6 +254,34 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 		return nil, fmt.Errorf("treasury: reserve address: %w", err)
 	}
 
+	var expected *decimal.Decimal
+	if len(requests) > 0 && requests[0].Amount.IsPositive() {
+		amount := requests[0].Amount
+		expected = &amount
+	}
+
+	// Merchant collection: the tenant's own wallet, whatever the corridor's
+	// bindings say, and never a fallback to one of our addresses.
+	merchant, err := s.merchantCollectionMode(ctx, tenantID, corr.CryptoAsset)
+	if err != nil {
+		return nil, fmt.Errorf("treasury: reserve address: %w", err)
+	}
+	if merchant {
+		addr, err := s.merchantWalletFor(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+		if err != nil {
+			return nil, err
+		}
+		r, err := s.persistReservation(ctx, tenantID, corridorID, s.providers["tenant_provided_wallet"], corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
+		if isUniqueViolation(err) {
+			return nil, ErrAddressInUse
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.CollectionMode = CollectionModeMerchant
+		return r, nil
+	}
+
 	bindings, err := s.corridorStore.ListActiveProviders(ctx, corridorID, corridor.ProviderTypeCollection)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: reserve address: %w", err)
@@ -236,17 +293,37 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 		if !ok || !provider.IsEnabled() {
 			continue
 		}
-		var addr ProviderAddress
-		if quoted, ok := provider.(quotedCollectionProvider); ok && len(requests) > 0 {
-			addr, err = quoted.ReserveDeposit(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork, requests[0])
-		} else {
-			addr, err = provider.ReserveAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+		// An HD address picked as free can be reserved by a concurrent
+		// request first (one open reservation per address); pick again —
+		// the next pass skips it — rather than fail this one.
+		for attempt := 1; ; attempt++ {
+			var addr ProviderAddress
+			if quoted, ok := provider.(quotedCollectionProvider); ok && len(requests) > 0 {
+				addr, err = quoted.ReserveDeposit(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork, requests[0])
+			} else {
+				addr, err = provider.ReserveAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork)
+			}
+			if err != nil {
+				lastErr = err
+				break
+			}
+			r, err := s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr, expected)
+			if isUniqueViolation(err) && provider.CustodyType() == CustodyTypeSelf && attempt < maxHDReserveAttempts {
+				continue
+			}
+			if isUniqueViolation(err) && provider.CustodyType() == CustodyTypeTenantProvided {
+				// The tenant's wallet is waiting on another session's
+				// payment (one open reservation per address).
+				return nil, ErrAddressInUse
+			}
+			if err != nil {
+				return nil, err
+			}
+			if r.CollectionMode, err = s.bindingCollectionMode(ctx, r); err != nil {
+				return nil, err
+			}
+			return r, nil
 		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return s.persistReservation(ctx, tenantID, corridorID, provider, corr.CryptoAsset, corr.CryptoNetwork, addr)
 	}
 	if lastErr != nil {
 		return nil, fmt.Errorf("%w: last error: %v", ErrNoProviderAvailable, lastErr)
@@ -254,7 +331,7 @@ func (s *Store) ReserveAddress(ctx context.Context, tenantID, corridorID uuid.UU
 	return nil, ErrNoProviderAvailable
 }
 
-func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uuid.UUID, provider CollectionProvider, cryptoAsset, cryptoNetwork string, addr ProviderAddress) (*AddressReservation, error) {
+func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uuid.UUID, provider CollectionProvider, cryptoAsset, cryptoNetwork string, addr ProviderAddress, expectedAmount *decimal.Decimal) (*AddressReservation, error) {
 	r := &AddressReservation{
 		Amount:            addr.Amount,
 		ExpiresAt:         addr.ExpiresAt,
@@ -269,15 +346,16 @@ func (s *Store) persistReservation(ctx context.Context, tenantID, corridorID uui
 		ProviderReference: addr.ProviderReference,
 		Status:            "reserved",
 		ReservedAt:        time.Now(),
+		ExpectedAmount:    expectedAmount,
 	}
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO treasury_address_reservations
 		   (tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		    address, address_tag, provider_reference, status, reserved_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		    address, address_tag, provider_reference, status, reserved_at, expected_amount)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		 RETURNING id`,
 		r.TenantID, r.CorridorID, r.ProviderName, string(r.CustodyType), r.CryptoAsset, r.CryptoNetwork,
-		r.Address, r.AddressTag, r.ProviderReference, r.Status, r.ReservedAt,
+		r.Address, r.AddressTag, r.ProviderReference, r.Status, r.ReservedAt, r.ExpectedAmount,
 	).Scan(&r.ID)
 	if err != nil {
 		return nil, fmt.Errorf("treasury: persist reservation: %w", err)
@@ -292,11 +370,11 @@ func (s *Store) GetReservation(ctx context.Context, id uuid.UUID) (*AddressReser
 	r.ID = id
 	err := s.pool.QueryRow(ctx,
 		`SELECT tenant_id, corridor_id, provider_name, custody_type, crypto_asset, crypto_network,
-		        address, address_tag, provider_reference, status, reserved_at, released_at
+		        address, address_tag, provider_reference, status, reserved_at, released_at, expected_amount
 		 FROM treasury_address_reservations WHERE id = $1`,
 		id,
 	).Scan(&r.TenantID, &r.CorridorID, &r.ProviderName, &custodyType, &r.CryptoAsset, &r.CryptoNetwork,
-		&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt)
+		&r.Address, &r.AddressTag, &r.ProviderReference, &r.Status, &r.ReservedAt, &r.ReleasedAt, &r.ExpectedAmount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReservationNotFound
 	}
@@ -316,16 +394,50 @@ func (s *Store) GetDepositInstructions(ctx context.Context, tenantID, corridorID
 		return nil, err
 	}
 	return &DepositInstructions{
-		Amount:        r.Amount,
-		ExpiresAt:     r.ExpiresAt,
-		ReservationID: r.ID,
-		TenantID:      r.TenantID,
-		ProviderName:  r.ProviderName,
-		CryptoAsset:   r.CryptoAsset,
-		CryptoNetwork: r.CryptoNetwork,
-		Address:       r.Address,
-		AddressTag:    r.AddressTag,
+		Amount:         r.Amount,
+		ExpiresAt:      r.ExpiresAt,
+		ReservationID:  r.ID,
+		TenantID:       r.TenantID,
+		ProviderName:   r.ProviderName,
+		CryptoAsset:    r.CryptoAsset,
+		CryptoNetwork:  r.CryptoNetwork,
+		Address:        r.Address,
+		AddressTag:     r.AddressTag,
+		CollectionMode: collectionModeFor(r),
 	}, nil
+}
+
+// collectionModeFor is the reservation's mode, platform when unset.
+func collectionModeFor(r *AddressReservation) string {
+	if r.CollectionMode == "" {
+		return CollectionModePlatform
+	}
+	return r.CollectionMode
+}
+
+// bindingCollectionMode decides who ends up with the crypto paid to an
+// address a corridor binding issued: the tenant for their own registered
+// wallet, and for an HD address derived from the parent mnemonic they gave
+// us (it's swept to their parent wallet); otherwise us.
+func (s *Store) bindingCollectionMode(ctx context.Context, r *AddressReservation) (string, error) {
+	switch r.CustodyType {
+	case CustodyTypeTenantProvided:
+		return CollectionModeTenant, nil
+	case CustodyTypeSelf:
+		chain, _ := wallet.ChainForNetwork(r.CryptoNetwork)
+		var tenantParent bool
+		err := s.pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM derived_addresses WHERE chain = $1 AND address = $2 AND parent_id IS NOT NULL)`,
+			string(chain), r.Address,
+		).Scan(&tenantParent)
+		if err != nil {
+			return "", fmt.Errorf("treasury: check address parent: %w", err)
+		}
+		if tenantParent {
+			return CollectionModeTenant, nil
+		}
+	}
+	return CollectionModePlatform, nil
 }
 
 // RecordCustodyBalance upserts the latest balance a partner-custodied

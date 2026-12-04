@@ -115,14 +115,45 @@ paths:
                 fiat_amount: { type: string, example: "100.00" }
                 payout_destination:
                   type: object
-                  description: Opaque, provider-shaped payout destination.
+                  description: >
+                    Opaque, provider-shaped payout destination. For NGN bank
+                    corridors (account_number + bank_code required) the
+                    account_number must be 10 digits and bank_code numeric,
+                    and the account is looked up with the bank before the
+                    session is created: an account the bank says doesn't
+                    exist is rejected (400). If the lookup service is
+                    unavailable the session is still created.
+                description:
+                  type: string
+                  maxLength: 255
+                  description: >
+                    Optional free-text note (trimmed). Returned on the
+                    session and the session.created webhook, and added to
+                    the payout bank narration (narration capped at 100
+                    characters).
       responses:
         "201":
           description: Session created
           content:
             application/json: { schema: { $ref: "#/components/schemas/Session" } }
         "400":
-          description: Corridor not supported, tenant not entitled, or invalid destination
+          description: Corridor not supported, tenant not entitled, invalid or unverifiable payout destination, or description too long
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: >
+            code deposit_address_in_use — the tenant collects this asset into
+            its own wallet (merchant collection) and that wallet already has a
+            session waiting for payment. One session per wallet at a time, so
+            deposits can't be confused; retry once that session is paid or
+            expires.
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "422":
+          description: >
+            code merchant_wallet_not_configured — the tenant collects this
+            asset into its own wallet but has no valid wallet for the network.
+            Never falls back to a platform address.
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
         "401":
@@ -147,6 +178,74 @@ paths:
             application/json: { schema: { $ref: "#/components/schemas/Session" } }
         "404":
           description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /sessions/{sessionID}/payout:
+    get:
+      tags: [tenant]
+      summary: What you owe for a session whose crypto you collected
+      description: >
+        Only for sessions with collection_mode "tenant" (your own registered
+        wallet, or addresses derived from your own parent mnemonic): the
+        crypto is yours, so you pay the recipient and send our share (the
+        spread) to platform_share_account. Also announced by the
+        settlement.awaiting_tenant_payout webhook. 409 until the deposit is
+        confirmed, or for a session whose payout is ours.
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      responses:
+        "200":
+          description: The payout
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (code no_tenant_payout_waiting)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+    post:
+      tags: [tenant]
+      summary: Report your payout to the recipient
+      description: >
+        status "paid" (reference required: your transfer reference) settles
+        the session; reporting again is a 409. status "failed" (with a
+        reason) is recorded, ops are emailed, the
+        settlement.tenant_payout_failed webhook fires, and the payout stays
+        open for a later "paid".
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [paid, failed] }
+                reference: { type: string, maxLength: 255 }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Recorded; returns the payout as it now stands
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "400":
+          description: Bad report (unknown status, paid without a reference, too long)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (already settled, or not tenant-collected)
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
@@ -254,6 +353,46 @@ paths:
           description: Invalid signature
         "404":
           description: Unknown provider or attempt
+
+  /webhooks/whatsapp:
+    get:
+      tags: [webhooks]
+      summary: Meta's one-time WhatsApp callback URL verification
+      security: []
+      parameters:
+        - { name: hub.mode, in: query, schema: { type: string, example: subscribe } }
+        - { name: hub.verify_token, in: query, schema: { type: string } }
+        - { name: hub.challenge, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The challenge, echoed as text/plain (verify token matched WHATSAPP_WEBHOOK_VERIFY_TOKEN)
+        "403":
+          description: Wrong or unconfigured verify token
+    post:
+      tags: [webhooks]
+      summary: Merchants' WhatsApp replies to settlement instructions
+      description: >
+        Verified with X-Hub-Signature-256 (HMAC-SHA256 of the raw body with
+        WHATSAPP_APP_SECRET). Each text, image or document is forwarded to
+        the ops Telegram chats, matched to a settlement by the quoted
+        instruction or by the sender's number; a single match awaiting the
+        merchant carries a "Settlement completed" button. Message ids already
+        forwarded are skipped on redelivery.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, description: Meta WhatsApp Cloud API webhook payload. }
+      responses:
+        "200":
+          description: Forwarded (or nothing to forward)
+        "401":
+          description: Invalid signature
+        "500":
+          description: A message couldn't be forwarded — Meta redelivers
+        "503":
+          description: WHATSAPP_APP_SECRET not configured
 
   /webhooks/treasury/busha:
     post:
@@ -934,6 +1073,53 @@ paths:
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
+  /admin/sessions/{sessionID}/deposit-review:
+    post:
+      tags: [admin]
+      summary: Ops verdict on a Bitcoin payment replaced by fee
+      description: >
+        A session enters deposit_review when its detected (unmined) Bitcoin
+        payment was replaced by another transaction spending the same
+        inputs. accept makes the deposit follow the replacing transaction
+        (only allowed when it pays the session's deposit address) and
+        returns the session to deposit_detected; it confirms and settles on
+        what the replacement paid. reject rejects the session and releases
+        its deposit address.
+      security: [{ adminAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verdict, reason]
+              properties:
+                verdict: { type: string, enum: [accept, reject] }
+                reason: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Verdict recorded
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Session" } }
+        "400":
+          description: Invalid verdict or missing reason
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Session not found
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: Session is not awaiting a deposit review
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "422":
+          description: accept refused - the replacing transaction does not pay this deposit address
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
   /admin/settlements:
     get:
       tags: [admin]
@@ -944,7 +1130,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [pending_dispatch, dispatching, settling, settled, settlement_failed, reversed, reversal_resolved]
+            enum: [pending_dispatch, dispatching, settling, settled, settlement_failed, awaiting_manual_payout, awaiting_merchant_payment, reversed, reversal_resolved]
             default: settlement_failed
       responses:
         "200":
@@ -954,6 +1140,170 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Settlement" }
+
+  /admin/settlements/{settlementID}/complete:
+    post:
+      tags: [admin]
+      summary: Mark a settlement paid by hand
+      description: >
+        For a settlement awaiting a manual payout, or awaiting the merchant
+        (merchant collection: the merchant has paid the recipient and our
+        spread). Same compare-and-set as the Telegram "Settlement completed"
+        button, so only the first of the two wins. A merchant settlement
+        posts nothing to the ledger — no money moved through us.
+      security: [{ adminAuth: [] }]
+      parameters:
+        - name: settlementID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Settled
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Settlement" } }
+        "404":
+          description: Unknown settlement
+        "409":
+          description: Not awaiting a manual or merchant payment (e.g. already completed)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /admin/hd-wallet:
+    get:
+      tags: [admin]
+      summary: The platform HD wallet's main and gas addresses
+      description: >
+        Main addresses (platform seed, account 0, index 0) are where sweeps of
+        our own HD deposit addresses go. Gas addresses (account 1) fund gas
+        for token sweeps. 503 when HD_SEED_PHRASE_ENCRYPTED is not set.
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Addresses by chain
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  main_addresses: { type: object, additionalProperties: { type: string } }
+                  gas_addresses: { type: object, additionalProperties: { type: string } }
+        "503": { description: HD wallet not configured }
+  /admin/tenants/{tenantID}/hd-parent:
+    parameters:
+      - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      tags: [admin]
+      summary: Which parent a tenant's HD deposit addresses come from
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Parent
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "404": { description: Tenant not found }
+        "503": { description: HD wallet not configured }
+    put:
+      tags: [admin]
+      summary: Set a tenant's own parent mnemonic
+      description: >
+        The tenant's BIP39 mnemonic becomes the parent of their new deposit
+        addresses (m/purpose'/coin'/0'/0/i, i >= 1), and those addresses are
+        swept to its main address (index 0). Stored encrypted with
+        HD_SEED_ENCRYPTION_KEY and never returned. A replaced parent is kept,
+        so addresses derived from it still sweep to it; setting it again
+        reactivates it.
+      security: [{ adminAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mnemonic]
+              properties:
+                mnemonic: { type: string, description: 12-24 word BIP39 mnemonic }
+      responses:
+        "200":
+          description: New parent
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "400": { description: Not a valid BIP39 mnemonic }
+        "404": { description: Tenant not found }
+        "409": { description: The mnemonic is another tenant's parent, or the platform seed }
+        "503": { description: HD wallet not configured }
+    delete:
+      tags: [admin]
+      summary: Put a tenant back on its branch of the platform seed
+      security: [{ adminAuth: [] }]
+      responses:
+        "200":
+          description: Parent now in use
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/HDParent" } }
+        "503": { description: HD wallet not configured }
+  /admin/tenants/{tenantID}/merchant-collection:
+    get:
+      tags: [admin]
+      summary: A tenant's merchant collection settings
+      security: [{ adminAuth: [] }]
+      parameters:
+        - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Settings
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/MerchantCollection" } }
+    put:
+      tags: [admin]
+      summary: Change a tenant's merchant collection settings
+      description: >
+        Per asset, collect straight into the tenant's own wallet ("merchant")
+        instead of the corridor's collection ("platform"). We never hold that
+        crypto, so settlement doesn't pay out: the tenant gets a WhatsApp
+        instruction to pay the recipient and our spread, and ops mark it
+        completed. Every field is optional and merged into the current
+        settings, which are validated as they'll be afterwards: each wallet
+        must be a valid mainnet address for its chain, each merchant asset
+        needs a wallet on a chain it can be received on (BTC: bitcoin; ETH:
+        ethereum; BNB: bsc; TRX: tron; USDT: tron, ethereum or bsc; USDC:
+        ethereum or bsc), and any merchant asset needs a WhatsApp number with
+        country code. Nothing is saved if any check fails. Sessions already
+        open keep the mode and address they were issued with.
+      security: [{ adminAuth: [] }]
+      parameters:
+        - { name: tenantID, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                collection_modes:
+                  type: object
+                  additionalProperties: { type: string, enum: [merchant, platform] }
+                  example: { BTC: merchant }
+                whatsapp_phone: { type: string, example: "+2348012345678" }
+                wallets:
+                  type: object
+                  description: By chain (bitcoin, ethereum, bsc, tron); an empty string removes one.
+                  additionalProperties: { type: string }
+                  example: { bitcoin: bc1q... }
+      responses:
+        "200":
+          description: Saved settings
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/MerchantCollection" } }
+        "400":
+          description: Every problem with the settings; nothing saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  problems: { type: array, items: { type: string } }
 
   /admin/settlements/{settlementID}/retry:
     post:
@@ -1220,7 +1570,7 @@ components:
         corridor_id: { type: string, format: uuid }
         status:
           type: string
-          enum: [screening, compliance_hold, rejected, pending, expired, deposit_detected, deposit_confirmed, settling, settled, settlement_failed, reversed, reversal_resolved]
+          enum: [screening, compliance_hold, rejected, pending, expired, deposit_detected, deposit_review, deposit_confirmed, settling, settled, settlement_failed, reversed, reversal_resolved]
         fiat_currency: { type: string }
         fiat_amount: { type: string }
         crypto_asset: { type: string }
@@ -1268,6 +1618,24 @@ components:
         approved: { type: boolean }
         reason: { type: string }
 
+    TenantPayout:
+      type: object
+      properties:
+        session_id: { type: string, format: uuid }
+        status: { type: string, enum: [awaiting_tenant_payout, settled] }
+        fiat_currency: { type: string }
+        payout_amount: { type: string, description: What you pay the session's recipient }
+        crypto_asset: { type: string }
+        crypto_amount: { type: string }
+        platform_share_amount: { type: string, description: Our spread, paid by you to platform_share_account }
+        platform_share_estimated: { type: boolean, description: true when the market price behind the share was unavailable and estimated }
+        platform_share_account:
+          type: object
+          properties:
+            bank: { type: string }
+            account_number: { type: string }
+            account_name: { type: string }
+        updated_at: { type: string, format: date-time }
     Session:
       type: object
       properties:
@@ -1280,6 +1648,14 @@ components:
         crypto_asset: { type: string }
         crypto_network: { type: string }
         deposit_reservation_id: { type: string, format: uuid, nullable: true }
+        description: { type: string, description: The tenant's note from creation; omitted when empty. }
+        payout_account_name:
+          type: string
+          description: Account name the bank returned when the payout destination was checked at creation; omitted when no live check ran.
+        collection_mode:
+          type: string
+          enum: [platform, merchant]
+          description: merchant when the deposit address is the tenant's own wallet (merchant collection) — settled by instruction to the merchant, never paid out by us.
         deposit_instructions:
           type: object
           description: Persisted collection instructions, present after a session enters pending.
@@ -1293,6 +1669,28 @@ components:
             amount: { type: string, description: Exact crypto amount to send. }
             expires_at: { type: string, format: date-time }
         created_at: { type: string }
+
+    HDParent:
+      type: object
+      properties:
+        source: { type: string, enum: [platform, tenant_supplied] }
+        set_at: { type: string, format: date-time, description: Only for tenant_supplied }
+        sweep_addresses:
+          type: object
+          description: Where sweeps of this tenant's HD addresses go, by chain.
+          additionalProperties: { type: string }
+    MerchantCollection:
+      type: object
+      properties:
+        collection_modes:
+          type: object
+          description: Assets collected into the tenant's own wallet.
+          additionalProperties: { type: string, enum: [merchant] }
+        whatsapp_phone: { type: string }
+        wallets:
+          type: object
+          additionalProperties: { type: string }
+        supported_assets: { type: array, items: { type: string } }
 
     ComplianceCase:
       type: object
@@ -1318,7 +1716,7 @@ components:
         tenant_id: { type: string, format: uuid }
         status:
           type: string
-          enum: [pending_dispatch, dispatching, settling, settled, settlement_failed, reversed, reversal_resolved]
+          enum: [pending_dispatch, dispatching, settling, settled, settlement_failed, awaiting_manual_payout, awaiting_merchant_payment, reversed, reversal_resolved]
         crypto_asset: { type: string }
         crypto_amount: { type: string }
         fiat_currency: { type: string }
@@ -1326,6 +1724,12 @@ components:
         tenant_payable_amount: { type: string }
         attempt_count: { type: integer }
         ops_paged: { type: boolean }
+        merchant_profit_amount:
+          type: string
+          description: Merchant collection only — our spread the merchant owes (received crypto at the market rate minus the recipient's payout).
+        merchant_profit_estimated:
+          type: boolean
+          description: True when the rate lock had no stored spread and 1% was assumed.
         created_at: { type: string }
 
     AccountRef:

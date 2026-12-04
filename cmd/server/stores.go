@@ -136,6 +136,15 @@ func buildStores(ctx context.Context, cfg *config.Config, pool *db.Pool) (*appSt
 	// long-lived ctx); every subscriber must register before that happens
 	// (see eventbus.Subscribe's doc comment), so wiring publishers/
 	// subscribers happens here, at construction time.
+	// The platform HD seed (HD_SEED_PHRASE_ENCRYPTED, v1's format). Unset
+	// leaves HD addresses off; set but undecryptable fails startup rather
+	// than silently issuing no addresses.
+	if cfg.Treasury.HDSeedPhraseEncrypted != "" {
+		if err := treasuryStore.LoadHDWalletSeed(cfg.Treasury.HDSeedPhraseEncrypted, cfg.Treasury.HDWalletSeedEncryptionKey); err != nil {
+			return nil, fmt.Errorf("build stores: %w", err)
+		}
+	}
+
 	bus := eventbus.New(pool, cfg.EventbusBatchSize)
 	treasuryStore.SetEventBus(bus)
 	complianceStore.SetEventBus(bus)
@@ -153,10 +162,14 @@ func buildStores(ctx context.Context, cfg *config.Config, pool *db.Pool) (*appSt
 		HydrogenPay: settlement.SettlementProviderConfig(cfg.Settlement.HydrogenPay),
 		Hyparrow:    settlement.HyparrowConfig(cfg.Settlement.Hyparrow),
 		Telegram:    settlement.TelegramConfig(cfg.Settlement.Telegram),
+		WhatsApp:    settlement.WhatsAppConfig(cfg.Settlement.WhatsApp),
 		SandboxMode: cfg.SandboxMode,
 	})
 	settlementStore.SetEventBus(bus)
 	settlementStore.RegisterEventHandlers()
+	// Payout bank details are checked when a session is created, before
+	// any crypto is collected (settlement/destination.go).
+	sessionStore.SetDestinationVerifier(settlementStore)
 
 	notificationStore := notification.New(pool, tenantStore, notification.Config{
 		OpsAlertEmail: cfg.Notification.OpsAlertEmail,

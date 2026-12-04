@@ -103,7 +103,8 @@ func TestSessionCreateAndDepositFlowOverHTTP(t *testing.T) {
 	if err := stores.treasury.RegisterTenantCustomWallet(ctx, tenantID, wallet.Ethereum, uniqueEVMAddress(t), ""); err != nil {
 		t.Fatalf("register tenant custom wallet: %v", err)
 	}
-	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, "tenant_provided_wallet", 1, true, nil); err != nil {
+	stores.treasury.RegisterCollectionProvider(platformTestCollection{})
+	if _, err := stores.corridor.UpsertProviderBinding(ctx, corridorID, corridor.ProviderTypeCollection, platformTestCollectionName, 1, true, nil); err != nil {
 		t.Fatalf("upsert collection provider binding: %v", err)
 	}
 
@@ -146,10 +147,12 @@ func TestSessionCreateAndDepositFlowOverHTTP(t *testing.T) {
 	createBody, _ := json.Marshal(map[string]string{
 		"crypto_asset": "USDT", "crypto_network": string(wallet.Ethereum),
 		"fiat_currency": fiatCurrency, "fiat_amount": "100.00",
+		"description": "  Invoice 42  ",
 	})
 	var createResp struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
+		ID          string `json:"id"`
+		Status      string `json:"status"`
+		Description string `json:"description"`
 	}
 	resp := doSigned(http.MethodPost, "/v2/sessions", createBody, &createResp)
 	if resp.StatusCode != http.StatusCreated {
@@ -157,6 +160,9 @@ func TestSessionCreateAndDepositFlowOverHTTP(t *testing.T) {
 	}
 	if createResp.Status != "compliance_hold" {
 		t.Fatalf("expected compliance_hold with no screening vendor configured, got %s", createResp.Status)
+	}
+	if createResp.Description != "Invoice 42" {
+		t.Fatalf("expected the trimmed description in the response, got %q", createResp.Description)
 	}
 	sessionID := createResp.ID
 
@@ -284,4 +290,3 @@ func waitForHTTPStatus(t *testing.T, doSigned func(method, path string, body []b
 	}
 	t.Fatalf("session %s did not reach status %s within timeout", sessionID, want)
 }
-

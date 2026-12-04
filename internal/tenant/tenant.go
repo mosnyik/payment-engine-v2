@@ -26,7 +26,7 @@ import (
 )
 
 // PortalMagicLinkTTL / PortalSessionTTL are fixed design constants, not ops
-// knobs — same convention session.SessionTTL/rate.slippageBuffer already
+// knobs — same convention session.SessionTTL/rate.DefaultLockTTL already
 // use for timers that don't need per-environment tuning.
 const (
 	PortalMagicLinkTTL = 15 * time.Minute

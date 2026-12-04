@@ -80,6 +80,11 @@ func TestGetRate_PublicEndpointReturnsPersistedCurrentRate(t *testing.T) {
 	}, fiatCurrency); err != nil {
 		t.Fatalf("upsert provider rate: %v", err)
 	}
+	// Zero spread: this test is about the pipeline and formatting, not the
+	// spread (TestGetRate_AppliesConfiguredSpread covers that).
+	if _, err := stores.rate.UpdateSettings(ctx, fiatCurrency, ptrDecimal(decimal.Zero), nil); err != nil {
+		t.Fatalf("zero spread: %v", err)
+	}
 	// The endpoint reads current_rates, not provider_rates directly — seed
 	// it the same way rate.CurrentRateJob's periodic tick would.
 	if _, err := stores.rate.ComputeAndPersistCurrentRate(ctx, fiatCurrency); err != nil {
@@ -126,8 +131,9 @@ func TestGetRate_SystemRateWinsWhenNoExternalProviderAvailable(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
-	if got.Rate != "1,650" {
-		t.Fatalf("expected 1,650, got %q", got.Rate)
+	// Default 1% spread (no rate_settings row): 1650 - 16.5.
+	if got.Rate != "1,633.5" {
+		t.Fatalf("expected 1,633.5 (1650 minus the default 1%% spread), got %q", got.Rate)
 	}
 }
 
@@ -147,6 +153,9 @@ func TestGetRate_CurrencyLowercaseIsNormalized(t *testing.T) {
 
 	var got struct {
 		Rate string `json:"rate"`
+	}
+	if _, err := stores.rate.UpdateSettings(ctx, fiatCurrency, ptrDecimal(decimal.Zero), nil); err != nil {
+		t.Fatalf("zero spread: %v", err)
 	}
 	// lower-cased on the wire — real callers shouldn't have to get casing
 	// exactly right (/rate/ngn should work same as /rate/NGN).

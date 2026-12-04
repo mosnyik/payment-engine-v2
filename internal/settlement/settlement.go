@@ -52,7 +52,7 @@ const (
 
 // Retry policy constants (ARCHITECTURE.md §8's "Settlement retry policy") —
 // compiled-in design decisions, not ops knobs, same convention as
-// session.SessionTTL and rate.slippageBuffer.
+// session.SessionTTL and rate.DefaultLockTTL.
 const (
 	MaxAutoRetryAttempts = 3
 	ConfirmationTimeout  = 10 * time.Minute
@@ -80,8 +80,13 @@ type Settlement struct {
 	// payload set by RetryPayout, consumed and cleared by the next dispatch
 	// attempt (dispatch.go).
 	PendingDestination json.RawMessage
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	// MerchantProfitAmount is 2Settle's spread the merchant owes, set only
+	// for a merchant-collected session (merchant.go);
+	// MerchantProfitEstimated when the rate lock had no stored spread.
+	MerchantProfitAmount    decimal.NullDecimal
+	MerchantProfitEstimated bool
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
 }
 
 // Config is what main.go builds from *config.Config to construct a Store —
@@ -97,6 +102,10 @@ type Config struct {
 	// Telegram is the manual-payout fallback (manual.go). Disabled, a
 	// payout that can't go out automatically ends in settlement_failed.
 	Telegram TelegramConfig
+
+	// WhatsApp carries merchant-collection settlement instructions out and
+	// the merchants' replies in (merchant.go, whatsapp_inbound.go).
+	WhatsApp WhatsAppConfig
 
 	// SandboxMode registers the fake sandbox settlement provider (see
 	// sandbox_provider.go) — set from config.Config.SandboxMode by
@@ -117,6 +126,11 @@ type Store struct {
 	// telegram is the manual-payout fallback and ops alert channel. Nil
 	// when not configured — every use is nil-checked.
 	telegram *telegramNotifier
+
+	// whatsapp sends merchant settlement instructions and fetches the media
+	// merchants reply with. Always set; unconfigured, sending fails with a
+	// reason and the instruction goes to Telegram instead.
+	whatsapp *whatsappClient
 
 	// bus publishes settlement.dispatched/completed/failed/reversed. Nil-safe
 	// — a Store built without one just skips publishing, same convention
@@ -169,6 +183,7 @@ func New(pool *db.Pool, ledgerStore *ledger.Ledger, corridorStore *corridor.Stor
 		rateStore:     rateStore,
 		providers:     providers,
 		telegram:      newTelegramNotifier(cfg.Telegram),
+		whatsapp:      newWhatsAppClient(cfg.WhatsApp),
 	}
 }
 
@@ -180,7 +195,8 @@ func (s *Store) SetEventBus(bus *eventbus.Bus) {
 
 const settlementColumns = `id, session_id, tenant_id, corridor_id, status, crypto_asset, crypto_amount,
 	fiat_currency, fiat_value, tenant_payable_amount, attempt_count,
-	confirmation_deadline_at, ops_paged_at, pending_destination, created_at, updated_at`
+	confirmation_deadline_at, ops_paged_at, pending_destination, created_at, updated_at,
+	merchant_profit_amount, merchant_profit_estimated`
 
 func scanSettlement(row pgx.Row) (*Settlement, error) {
 	var st Settlement
@@ -189,6 +205,7 @@ func scanSettlement(row pgx.Row) (*Settlement, error) {
 		&st.ID, &st.SessionID, &st.TenantID, &st.CorridorID, &status, &st.CryptoAsset, &st.CryptoAmount,
 		&st.FiatCurrency, &st.FiatValue, &st.TenantPayableAmount, &st.AttemptCount,
 		&st.ConfirmationDeadlineAt, &st.OpsPagedAt, &st.PendingDestination, &st.CreatedAt, &st.UpdatedAt,
+		&st.MerchantProfitAmount, &st.MerchantProfitEstimated,
 	)
 	if err != nil {
 		return nil, err

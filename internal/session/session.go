@@ -13,7 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -40,6 +42,7 @@ const (
 	StatusPending          Status = "pending"
 	StatusExpired          Status = "expired"
 	StatusDepositDetected  Status = "deposit_detected"
+	StatusDepositReview    Status = "deposit_review" // Bitcoin payment replaced by fee; ops decide (ResolveDepositReview)
 	StatusDepositConfirmed Status = "deposit_confirmed"
 	StatusSettling         Status = "settling"
 	StatusSettled          Status = "settled"
@@ -50,7 +53,7 @@ const (
 
 // SessionTTL is the hard pre-deposit expiry / post-deposit SLA line
 // (ARCHITECTURE.md §8's "one firm 30-minute promise") — a fixed design
-// decision, not an ops knob, same convention as rate.slippageBuffer.
+// decision, not an ops knob, same convention as rate.DefaultLockTTL.
 const SessionTTL = 30 * time.Minute
 
 var (
@@ -61,7 +64,37 @@ var (
 	// can errors.Is against this package alone, same convention as the two
 	// errors above.
 	ErrInvalidDestination = errors.New("session: payout destination invalid")
+	// ErrInvalidDescription: the description is longer than
+	// MaxDescriptionLength characters.
+	ErrInvalidDescription = errors.New("session: description too long")
+	// ErrMerchantWalletNotConfigured: the tenant collects this asset into
+	// its own wallet (merchant mode) but has no usable wallet for the
+	// network. Wraps treasury.ErrMerchantWalletNotConfigured.
+	ErrMerchantWalletNotConfigured = errors.New("session: merchant wallet not configured")
+	// ErrDepositAddressInUse: a merchant wallet is reused across sessions,
+	// so only one session per wallet address can be waiting for a payment
+	// at a time (whatever the asset — an address has at most one open
+	// reservation) — otherwise two deposits can't be told apart.
+	ErrDepositAddressInUse = errors.New("session: deposit address in use by another open session")
 )
+
+// merchantOpenStatuses are the states in which a merchant session's
+// deposit is still unmatched or under review — the window in which a second
+// session on the same wallet would make deposits ambiguous.
+const merchantOpenStatuses = `('pending', 'deposit_detected', 'deposit_review')`
+
+// MaxDescriptionLength caps a session's free-text description (characters).
+const MaxDescriptionLength = 255
+
+// DestinationVerifier checks a payout destination before a session takes
+// any crypto — implemented by internal/settlement (bank-detail format and,
+// for NGN, a live account lookup). It returns the account name the bank
+// reported ("" when no live check ran) or an error wrapping
+// corridor.ErrDestinationInvalid when the destination definitely can't be
+// paid. It never fails a session because the bank lookup itself is down.
+type DestinationVerifier interface {
+	VerifyPayoutDestination(ctx context.Context, fiatCurrency string, requiredFields []string, destination json.RawMessage) (accountName string, err error)
+}
 
 // EntitlementChecker is the one tenant-module capability session needs —
 // a narrow interface, not internal/tenant.Store directly, so the module
@@ -90,8 +123,22 @@ type Session struct {
 	// "Payout destination") — never a tenant-level field, since one tenant
 	// can hold entitlements across multiple corridors/currencies at once.
 	PayoutDestination json.RawMessage
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// Description is the tenant's free-text note (may be empty); it also
+	// goes into the payout bank narration.
+	Description string
+	// PayoutAccountName is the account name the bank returned for the
+	// payout destination at creation, "" when no live check ran.
+	PayoutAccountName string
+	// CollectionMode is who ends up with the crypto, frozen when the address
+	// is issued: treasury.CollectionModeMerchant (ops switched the asset to
+	// the tenant's own wallet; settled by WhatsApp instruction),
+	// CollectionModeTenant (the tenant's registered wallet or its own parent
+	// mnemonic; the tenant pays out and reports it), else
+	// CollectionModePlatform (we pay out). Only platform is ever paid from
+	// our float.
+	CollectionMode string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type Store struct {
@@ -101,6 +148,9 @@ type Store struct {
 	rateStore       *rate.Store
 	treasuryStore   *treasury.Store
 	entitlement     EntitlementChecker
+	// destinationVerifier is optional (SetDestinationVerifier); without it
+	// only the corridor's required-field check runs.
+	destinationVerifier DestinationVerifier
 
 	// bus publishes session.created/deposit_detected/deposit_confirmed and
 	// drives the deposit-side transitions in events.go. Nil-safe — a Store
@@ -122,9 +172,16 @@ func New(pool *db.Pool, corridorStore *corridor.Store, complianceStore *complian
 	}
 }
 
+// SetDestinationVerifier wires the payout-destination check CreateSession
+// runs before reserving an address (settlement.Store in production).
+func (s *Store) SetDestinationVerifier(v DestinationVerifier) {
+	s.destinationVerifier = v
+}
+
 const sessionColumns = `id, tenant_id, corridor_id, status, fiat_currency, fiat_amount,
 	crypto_asset, crypto_network, compliance_case_id, rate_lock_id,
-	deposit_reservation_id, sla_breached_at, payout_destination, created_at, updated_at, deposit_instructions`
+	deposit_reservation_id, sla_breached_at, payout_destination, created_at, updated_at, deposit_instructions,
+	description, payout_account_name, collection_mode`
 
 func scanSession(row pgx.Row) (*Session, error) {
 	var sess Session
@@ -133,6 +190,7 @@ func scanSession(row pgx.Row) (*Session, error) {
 		&sess.ID, &sess.TenantID, &sess.CorridorID, &status, &sess.FiatCurrency, &sess.FiatAmount,
 		&sess.CryptoAsset, &sess.CryptoNetwork, &sess.ComplianceCaseID, &sess.RateLockID,
 		&sess.DepositReservationID, &sess.SLABreachedAt, &sess.PayoutDestination, &sess.CreatedAt, &sess.UpdatedAt, &sess.DepositInstructions,
+		&sess.Description, &sess.PayoutAccountName, &sess.CollectionMode,
 	)
 	if err != nil {
 		return nil, err
@@ -144,8 +202,14 @@ func scanSession(row pgx.Row) (*Session, error) {
 // CreateSession is the orchestration entry point: corridor lookup ->
 // entitlement check -> compliance.ScreenSession() -> (approved:
 // rate.LockRate() + treasury.GetDepositInstructions()) -> pending, or hold/
-// rejected per the compliance decision.
-func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAsset, cryptoNetwork, fiatCurrency string, fiatAmount decimal.Decimal, payoutDestination json.RawMessage) (*Session, error) {
+// rejected per the compliance decision. description is optional free text
+// (trimmed, at most MaxDescriptionLength characters).
+func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAsset, cryptoNetwork, fiatCurrency string, fiatAmount decimal.Decimal, payoutDestination json.RawMessage, description string) (*Session, error) {
+	description = strings.TrimSpace(description)
+	if utf8.RuneCountInString(description) > MaxDescriptionLength {
+		return nil, fmt.Errorf("%w: %d characters, max %d", ErrInvalidDescription, utf8.RuneCountInString(description), MaxDescriptionLength)
+	}
+
 	corr, err := s.corridorStore.GetCorridor(ctx, cryptoAsset, cryptoNetwork, fiatCurrency)
 	if errors.Is(err, corridor.ErrNotFound) {
 		return nil, ErrCorridorNotSupported
@@ -173,11 +237,43 @@ func (s *Store) CreateSession(ctx context.Context, tenantID uuid.UUID, cryptoAss
 		return nil, ErrNotEntitled
 	}
 
+	// Bank details are checked (format, and for NGN a live account lookup)
+	// before any address is reserved — a payout that can't land must fail
+	// here, not after the crypto has been collected. After the entitlement
+	// check so an unentitled caller can't use this to probe accounts.
+	accountName := ""
+	if s.destinationVerifier != nil {
+		accountName, err = s.destinationVerifier.VerifyPayoutDestination(ctx, corr.FiatCurrency, corr.RequiredDestinationFields, payoutDestination)
+		if errors.Is(err, corridor.ErrDestinationInvalid) {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidDestination, err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("session: verify payout destination: %w", err)
+		}
+	}
+
+	// Merchant collection: refuse up front when there's no wallet to be paid
+	// into, or the wallet already has a session waiting for a payment.
+	if address, merchant, err := s.treasuryStore.MerchantDepositAddress(ctx, tenantID, corr.CryptoAsset, corr.CryptoNetwork); err != nil {
+		if errors.Is(err, treasury.ErrMerchantWalletNotConfigured) {
+			return nil, fmt.Errorf("%w: %v", ErrMerchantWalletNotConfigured, err)
+		}
+		return nil, fmt.Errorf("session: merchant collection: %w", err)
+	} else if merchant {
+		inUse, err := s.merchantAddressInUse(ctx, s.pool, address, uuid.Nil)
+		if err != nil {
+			return nil, err
+		}
+		if inUse {
+			return nil, ErrDepositAddressInUse
+		}
+	}
+
 	row := s.pool.QueryRow(ctx,
-		`INSERT INTO sessions (tenant_id, corridor_id, status, fiat_currency, fiat_amount, crypto_asset, crypto_network, payout_destination)
-		 VALUES ($1, $2, 'screening', $3, $4, $5, $6, $7)
+		`INSERT INTO sessions (tenant_id, corridor_id, status, fiat_currency, fiat_amount, crypto_asset, crypto_network, payout_destination, description, payout_account_name)
+		 VALUES ($1, $2, 'screening', $3, $4, $5, $6, $7, $8, $9)
 		 RETURNING `+sessionColumns,
-		tenantID, corr.ID, fiatCurrency, fiatAmount, cryptoAsset, cryptoNetwork, payoutDestination,
+		tenantID, corr.ID, fiatCurrency, fiatAmount, cryptoAsset, cryptoNetwork, payoutDestination, description, accountName,
 	)
 	sess, err := scanSession(row)
 	if err != nil {
@@ -270,8 +366,23 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 	amount := lock.FiatToCrypto(current.FiatAmount).RoundUp(precision)
 	instructions, err := s.treasuryStore.GetDepositInstructions(ctx, tenantID, corr.ID, treasury.DepositRequest{Amount: amount})
+	if errors.Is(err, treasury.ErrMerchantWalletNotConfigured) {
+		return nil, fmt.Errorf("%w: %v", ErrMerchantWalletNotConfigured, err)
+	}
+	if errors.Is(err, treasury.ErrAddressInUse) {
+		// Lost the wallet to a concurrent request: this session can never
+		// get an address, so close it now rather than leave it screening.
+		if _, err := s.casTransition(ctx, id, from, StatusExpired, "expired"); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		return nil, ErrDepositAddressInUse
+	}
 	if err != nil {
 		return nil, fmt.Errorf("session: get deposit instructions: %w", err)
+	}
+	collectionMode := instructions.CollectionMode
+	if collectionMode == "" {
+		collectionMode = treasury.CollectionModePlatform
 	}
 	if instructions.Amount == "" {
 		instructions.Amount = amount.String()
@@ -290,11 +401,38 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 	defer tx.Rollback(ctx) // no-op once committed
 
+	if collectionMode == treasury.CollectionModeMerchant {
+		// Serialize sessions going pending on this wallet, then re-check
+		// under the lock: the check in CreateSession alone can't stop two
+		// concurrent requests both passing it.
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended('merchant-address:' || lower($1), 0))`,
+			instructions.Address,
+		); err != nil {
+			return nil, fmt.Errorf("session: lock merchant address: %w", err)
+		}
+		inUse, err := s.merchantAddressInUse(ctx, tx, instructions.Address, id)
+		if err != nil {
+			return nil, err
+		}
+		if inUse {
+			_ = tx.Rollback(ctx)
+			if err := s.treasuryStore.ReleaseReservation(ctx, instructions.ReservationID); err != nil {
+				return nil, fmt.Errorf("session: release unused reservation: %w", err)
+			}
+			if _, err := s.casTransition(ctx, id, from, StatusExpired, "expired"); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			return nil, ErrDepositAddressInUse
+		}
+	}
+
 	row := tx.QueryRow(ctx,
-		`UPDATE sessions SET status = 'pending', rate_lock_id = $2, deposit_reservation_id = $3, deposit_instructions = $5, updated_at = now()
+		`UPDATE sessions SET status = 'pending', rate_lock_id = $2, deposit_reservation_id = $3, deposit_instructions = $5,
+		   collection_mode = $6, updated_at = now()
 		 WHERE id = $1 AND status = $4
 		 RETURNING `+sessionColumns,
-		id, lock.ID, instructions.ReservationID, string(from), instructions,
+		id, lock.ID, instructions.ReservationID, string(from), instructions, collectionMode,
 	)
 	sess, err := scanSession(row)
 	if err != nil {
@@ -302,10 +440,14 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 	}
 
 	if s.bus != nil {
-		payload, err := json.Marshal(map[string]string{
+		created := map[string]string{
 			"tenant_id":   tenantID.String(),
 			"corridor_id": corr.ID.String(),
-		})
+		}
+		if sess.Description != "" {
+			created["description"] = sess.Description
+		}
+		payload, err := json.Marshal(created)
 		if err != nil {
 			return nil, fmt.Errorf("session: marshal session.created payload: %w", err)
 		}
@@ -323,6 +465,26 @@ func (s *Store) transitionToPending(ctx context.Context, id, tenantID uuid.UUID,
 		return nil, fmt.Errorf("session: commit pending transition: %w", err)
 	}
 	return sess, nil
+}
+
+// merchantAddressInUse reports whether another merchant session (not
+// exclude) is waiting for a payment to address.
+func (s *Store) merchantAddressInUse(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, address string, exclude uuid.UUID) (bool, error) {
+	var inUse bool
+	err := q.QueryRow(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM sessions s
+		   JOIN treasury_address_reservations r ON r.id = s.deposit_reservation_id
+		   WHERE s.collection_mode = 'merchant' AND lower(r.address) = lower($1)
+		     AND s.status IN `+merchantOpenStatuses+` AND s.id <> $2)`,
+		address, exclude,
+	).Scan(&inUse)
+	if err != nil {
+		return false, fmt.Errorf("session: check merchant address in use: %w", err)
+	}
+	return inUse, nil
 }
 
 // GetSession looks up a session by id.
@@ -414,6 +576,79 @@ func (s *Store) ResolveComplianceHold(ctx context.Context, sessionID, adminID uu
 		return nil, fmt.Errorf("session: get corridor: %w", err)
 	}
 	return s.transitionToPending(ctx, sessionID, sess.TenantID, corr, StatusComplianceHold)
+}
+
+// ErrNotInDepositReview means ResolveDepositReview was called against a
+// session that isn't waiting on a replace-by-fee verdict.
+var ErrNotInDepositReview = errors.New("session: not in deposit_review")
+
+// ResolveDepositReview records ops' verdict on a session whose Bitcoin
+// payment was replaced by fee (deposit_review). Accept: the reservation
+// follows the replacing transaction (which must pay the session's deposit
+// address — treasury.ErrReplacementNotToAddress otherwise) and the session
+// returns to deposit_detected, confirming and settling on what the
+// replacement paid. Reject: the session is rejected and its deposit
+// address released. The verdict, the transition and the event commit
+// together.
+func (s *Store) ResolveDepositReview(ctx context.Context, sessionID, adminID uuid.UUID, accept bool, reason string) (*Session, error) {
+	current, err := s.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if current.Status != StatusDepositReview || current.DepositReservationID == nil {
+		return nil, ErrNotInDepositReview
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("session: begin resolve deposit review: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := s.treasuryStore.ResolveReplacedDeposit(ctx, tx, *current.DepositReservationID, adminID, accept, reason); err != nil {
+		return nil, err
+	}
+
+	to, eventType := StatusRejected, "session.deposit_rejected"
+	if accept {
+		to, eventType = StatusDepositDetected, "session.deposit_review_accepted"
+	}
+	sess, err := scanSession(tx.QueryRow(ctx,
+		`UPDATE sessions SET status = $3, updated_at = now()
+		 WHERE id = $1 AND status = $2
+		 RETURNING `+sessionColumns,
+		sessionID, string(StatusDepositReview), string(to),
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotInDepositReview
+	}
+	if err != nil {
+		return nil, fmt.Errorf("session: resolve deposit review: %w", err)
+	}
+
+	if s.bus != nil {
+		payload, err := json.Marshal(map[string]string{
+			"reservation_id": current.DepositReservationID.String(),
+			"tenant_id":      sess.TenantID.String(),
+			"reason":         reason,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("session: marshal %s payload: %w", eventType, err)
+		}
+		if err := s.bus.Publish(ctx, tx, eventbus.Event{
+			EventType:     eventType,
+			AggregateType: "session",
+			AggregateID:   sessionID,
+			Payload:       payload,
+		}); err != nil {
+			return nil, fmt.Errorf("session: publish %s: %w", eventType, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("session: commit resolve deposit review: %w", err)
+	}
+	return sess, nil
 }
 
 // casTransition is the shared shape for a plain state transition that
