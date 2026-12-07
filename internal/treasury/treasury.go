@@ -127,11 +127,14 @@ type Config struct {
 	SandboxMode bool
 }
 
-// ChainConfig mirrors config.ChainConfig — see watcher.go.
+// ChainConfig mirrors config.ChainConfig. APIURL/APIKey are the explorer
+// the watcher reads (watcher.go); RPCURL is the EVM JSON-RPC node sweeps
+// use (evm_rpc.go).
 type ChainConfig struct {
 	Enabled          bool
 	APIURL           string
 	APIKey           string
+	RPCURL           string
 	MinConfirmations int
 }
 

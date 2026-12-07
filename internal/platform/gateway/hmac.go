@@ -68,6 +68,11 @@ const (
 	// must be granted explicitly (RequireExplicitPermission): every call
 	// is billed by the KYC provider, so an unscoped key doesn't get it.
 	PermissionKYCVerify = "kyc:verify"
+
+	// PermissionBanksResolve gates POST /v2/banks/resolve. Explicit only,
+	// like kyc:verify: every lookup is billed by Nuban and returns a
+	// person's account name.
+	PermissionBanksResolve = "banks:resolve"
 )
 
 // CredentialLookup resolves an API key to the tenant's HMAC secret, the
@@ -231,7 +236,8 @@ func RequirePermission(perm string) func(http.Handler) http.Handler {
 
 // RequireExplicitPermission is RequirePermission without the "empty list
 // means unrestricted" rule: the key must list perm itself. Used for
-// actions that cost money per call (PermissionKYCVerify), so a key issued
+// actions that cost money per call (PermissionKYCVerify,
+// PermissionBanksResolve), so a key issued
 // before the action existed, or issued unscoped, never gains it silently.
 func RequireExplicitPermission(perm string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

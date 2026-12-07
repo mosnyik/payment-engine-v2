@@ -765,62 +765,6 @@ func (c *etherscanClient) getJSON(ctx context.Context, url string, out any) erro
 	return nil
 }
 
-// NonceAt returns address's next transaction count (nonce), for sweep.go
-// to build an EVM sweep transaction.
-func (c *etherscanClient) NonceAt(ctx context.Context, address string) (uint64, error) {
-	url := fmt.Sprintf("%s?chainid=%d&module=proxy&action=eth_getTransactionCount&address=%s&tag=latest&apikey=%s",
-		c.baseURL(), etherscanChainID[c.chain], address, c.apiKey)
-	var resp struct {
-		Result string `json:"result"`
-	}
-	if err := c.getJSON(ctx, url, &resp); err != nil {
-		return 0, err
-	}
-	nonce, err := strconv.ParseUint(strings.TrimPrefix(resp.Result, "0x"), 16, 64)
-	if err != nil {
-		return 0, fmt.Errorf("treasury: parse eth_getTransactionCount %q: %w", resp.Result, err)
-	}
-	return nonce, nil
-}
-
-// SuggestedGasPrice returns the network's current gas price (wei), used as
-// a simple (non-EIP-1559-priority-fee-aware) basis for both
-// maxFeePerGas/maxPriorityFeePerGas in sweep.go — adequate for this
-// system's sweep transactions, which aren't latency-sensitive the way a
-// user-facing transaction might be.
-func (c *etherscanClient) SuggestedGasPrice(ctx context.Context) (decimal.Decimal, error) {
-	url := fmt.Sprintf("%s?chainid=%d&module=proxy&action=eth_gasPrice&apikey=%s", c.baseURL(), etherscanChainID[c.chain], c.apiKey)
-	var resp struct {
-		Result string `json:"result"`
-	}
-	if err := c.getJSON(ctx, url, &resp); err != nil {
-		return decimal.Decimal{}, err
-	}
-	wei, ok := new(big.Int).SetString(strings.TrimPrefix(resp.Result, "0x"), 16)
-	if !ok {
-		return decimal.Decimal{}, fmt.Errorf("treasury: parse eth_gasPrice %q", resp.Result)
-	}
-	return decimal.NewFromBigInt(wei, 0), nil
-}
-
-// NativeBalance returns address's native asset balance (ETH/BNB), for
-// sweep.go's gas pre-funding check before a token sweep.
-func (c *etherscanClient) NativeBalance(ctx context.Context, address string) (decimal.Decimal, error) {
-	url := fmt.Sprintf("%s?chainid=%d&module=account&action=balance&address=%s&tag=latest&apikey=%s",
-		c.baseURL(), etherscanChainID[c.chain], address, c.apiKey)
-	var resp struct {
-		Result string `json:"result"` // decimal string, wei
-	}
-	if err := c.getJSON(ctx, url, &resp); err != nil {
-		return decimal.Decimal{}, err
-	}
-	wei, ok := new(big.Int).SetString(resp.Result, 10)
-	if !ok {
-		return decimal.Decimal{}, fmt.Errorf("treasury: parse native balance %q", resp.Result)
-	}
-	return decimal.NewFromBigInt(wei, -18), nil
-}
-
 func (c *etherscanClient) TipHeight(ctx context.Context) (int64, error) {
 	url := fmt.Sprintf("%s?chainid=%d&module=proxy&action=eth_blockNumber&apikey=%s", c.baseURL(), etherscanChainID[c.chain], c.apiKey)
 	var resp struct {

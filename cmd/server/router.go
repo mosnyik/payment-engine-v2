@@ -77,6 +77,10 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	kh := &kycHandlers{kyc: stores.kyc}
 	protected.With(gateway.RequireExplicitPermission(gateway.PermissionKYCVerify)).Post("/kyc/verify", kh.verify)
 
+	// Bank account lookup (Nuban). Explicit permission only, same reason.
+	bkh := &bankHandlers{bank: stores.bank}
+	protected.With(gateway.RequireExplicitPermission(gateway.PermissionBanksResolve)).Post("/banks/resolve", bkh.resolve)
+
 	h := &adminHandlers{tenant: stores.tenant, compliance: stores.compliance, admin: stores.admin, session: stores.session, sandboxMode: cfg.SandboxMode}
 	bh := &adminBrowseHandlers{tenant: stores.tenant, corridor: stores.corridor, session: stores.session, admin: stores.admin, requestAudit: stores.audit}
 	sth := &settlementHandlers{settlement: stores.settlement}
