@@ -187,10 +187,10 @@ func NewSweeper(store *Store, cfg SweepConfig, chains map[wallet.Chain]ChainConf
 		s.chains[wallet.Bitcoin] = &btcSweepChain{api: &blockstreamClient{apiURL: cc.APIURL, client: httpClient}, client: httpClient}
 	}
 	if cc, ok := chains[wallet.Ethereum]; ok && cc.Enabled {
-		s.chains[wallet.Ethereum] = &evmSweepChain{api: &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.Ethereum, client: httpClient}}
+		s.chains[wallet.Ethereum] = &evmSweepChain{api: newEVMRPCClient(cc.RPCURL, wallet.Ethereum, httpClient), chain: wallet.Ethereum}
 	}
 	if cc, ok := chains[wallet.BSC]; ok && cc.Enabled {
-		s.chains[wallet.BSC] = &evmSweepChain{api: &etherscanClient{apiURL: cc.APIURL, apiKey: cc.APIKey, chain: wallet.BSC, client: httpClient}}
+		s.chains[wallet.BSC] = &evmSweepChain{api: newEVMRPCClient(cc.RPCURL, wallet.BSC, httpClient), chain: wallet.BSC}
 	}
 	if cc, ok := chains[wallet.Tron]; ok && cc.Enabled {
 		tc := &tronSweepChain{api: &tronGridWatcherClient{apiURL: cc.APIURL, apiKey: cc.APIKey, client: httpClient}}
@@ -200,6 +200,33 @@ func NewSweeper(store *Store, cfg SweepConfig, chains map[wallet.Chain]ChainConf
 		s.chains[wallet.Tron] = tc
 	}
 	return s
+}
+
+// CheckRPC asks each EVM chain's JSON-RPC node for its chain ID. A node on
+// the wrong network (say BSC_RPC_URL pointing at Ethereum) is an error —
+// sweeps there would sign for the wrong chain and every one would fail.
+// An unreachable node is only logged: it may be a blip, and a failing
+// sweep is retried and paged on anyway.
+func (s *Sweeper) CheckRPC(ctx context.Context) error {
+	for _, chain := range []wallet.Chain{wallet.Ethereum, wallet.BSC} {
+		c, ok := s.chains[chain].(*evmSweepChain)
+		if !ok {
+			continue
+		}
+		rpc, ok := c.api.(*evmRPCClient)
+		if !ok {
+			continue
+		}
+		id, err := rpc.ChainID(ctx)
+		if err != nil {
+			log.Printf("treasury: %s rpc not reachable at startup (sweeps will retry): %v", chain, err)
+			continue
+		}
+		if want := int64(etherscanChainID[chain]); id != want {
+			return fmt.Errorf("treasury: %s rpc is on chain id %d, want %d — check %s_RPC_URL", chain, id, want, strings.ToUpper(string(chain)))
+		}
+	}
+	return nil
 }
 
 // SetAlerter wires the ops page for sweeps that need a person.

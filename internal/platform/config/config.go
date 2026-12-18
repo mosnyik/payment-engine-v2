@@ -100,6 +100,11 @@ type Config struct {
 	// answers 503, unless SANDBOX_MODE is on (free simulated results).
 	NubanKYC NubanKYCConfig
 
+	// NubanBank is the account-name lookup behind POST /v2/banks/resolve
+	// (internal/bank NubanResolver) — v1's NUBAN_API_KEY. Off when the key
+	// is unset: the endpoint then answers 503, unless SANDBOX_MODE is on.
+	NubanBank NubanBankConfig
+
 	RateEngine   RateEngineConfig
 	Treasury     TreasuryConfig
 	Session      SessionConfig
@@ -152,12 +157,24 @@ type YouverifyConfig struct {
 }
 
 // NubanKYCConfig is the KYC vendor's settings (NUBAN_KYC_*). Separate
-// from the v1 account-lookup NUBAN_API_KEY: different product and host.
+// from the account-lookup NUBAN_API_KEY (NubanBankConfig): different
+// product and host.
 type NubanKYCConfig struct {
 	Enabled bool
 	APIURL  string // default https://api-kycdata.nuban.com.ng (live, billed)
 	APIKey  string
 }
+
+// NubanBankConfig is Nuban's account-name lookup (NUBAN_API_KEY,
+// NUBAN_API_URL) — same key and API as v1, a different product from
+// NubanKYCConfig.
+type NubanBankConfig struct {
+	APIURL string // default https://app.nuban.com.ng
+	APIKey string
+}
+
+// Enabled reports whether a key is configured.
+func (c NubanBankConfig) Enabled() bool { return c.APIKey != "" }
 
 type RateProviderConfig struct {
 	Enabled bool
@@ -339,15 +356,25 @@ type NotificationConfig struct {
 	Email                EmailProviderConfig
 }
 
-// ChainConfig configures one self-custody chain watcher/broadcaster. APIURL
-// is a REST explorer endpoint for bitcoin/ethereum/bsc (Blockstream /
-// Etherscan V2 / an EVM JSON-RPC URL) or a gRPC host:port for tron
-// (TronGrid). All default disabled — self-custody stays off until both a
-// seed is loaded and the specific chain is turned on.
+// ChainConfig configures one self-custody chain. The credentials use v1's
+// variable names, so one .env block serves both deployments:
+//
+//   - APIURL/APIKey: the explorer the deposit watcher lists transactions
+//     from — Blockstream (BLOCKSTREAM_API_URL), Etherscan V2
+//     (ETHERSCAN_API_URL/KEY, BSCSCAN_API_URL/KEY) or TronGrid
+//     (TRONGRID_API_URL/KEY).
+//   - RPCURL: EVM chains only — the JSON-RPC node sweeps read balances
+//     from and broadcast through (ETHEREUM_RPC_URL, BSC_RPC_URL), as v1's
+//     sweeper does. A provider key, if any, is part of the URL (e.g.
+//     Alchemy's .../v2/<key>).
+//
+// All default disabled — self-custody stays off until both a seed is
+// loaded and the specific chain is turned on.
 type ChainConfig struct {
 	Enabled          bool
 	APIURL           string
 	APIKey           string
+	RPCURL           string
 	MinConfirmations int
 }
 
@@ -377,7 +404,7 @@ type SweepConfig struct {
 	// RetryDelay (SWEEP_RETRY_DELAY, default 10m): wait after a failure.
 	RetryDelay time.Duration
 	// TronGRPCEndpoint (TRON_GRPC_ENDPOINT, e.g. grpc.trongrid.io:50051)
-	// signs and broadcasts Tron sweeps. Reads still go through TRON_API_URL.
+	// signs and broadcasts Tron sweeps. Reads still go through TRONGRID_API_URL.
 	TronGRPCEndpoint string
 	// TronGRPCTLS (TRON_GRPC_TLS, default false): TronGrid's public gRPC
 	// port is plaintext; set for a provider that serves gRPC over TLS.
@@ -490,6 +517,17 @@ func Load(source Source) (*Config, error) {
 		}
 	}
 
+	nubanBank := NubanBankConfig{
+		APIURL: stringOrDefault(source, "NUBAN_API_URL", "https://app.nuban.com.ng"),
+		APIKey: strings.TrimSpace(stringOrDefault(source, "NUBAN_API_KEY", "")),
+	}
+	if nubanBank.Enabled() {
+		u, err := url.Parse(nubanBank.APIURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || (u.Path != "" && u.Path != "/") {
+			errs = append(errs, "NUBAN_API_URL must be an HTTPS origin (e.g. https://app.nuban.com.ng)")
+		}
+	}
+
 	session := SessionConfig{
 		TTLCheckInterval: durationOrDefault(source, "SESSION_TTL_CHECK_INTERVAL", 30*time.Second, &errs),
 	}
@@ -504,12 +542,8 @@ func Load(source Source) (*Config, error) {
 	}
 
 	// Optional: without them HD (self-custody) wallets stay off. Same names
-	// and format as v1; HD_WALLET_SEED_ENCRYPTION_KEY is the older v2 name
-	// for the key, still read as a fallback.
+	// and format as v1.
 	hdWalletSeedEncryptionKeyHex := stringOrDefault(source, "HD_SEED_ENCRYPTION_KEY", "")
-	if hdWalletSeedEncryptionKeyHex == "" {
-		hdWalletSeedEncryptionKeyHex = stringOrDefault(source, "HD_WALLET_SEED_ENCRYPTION_KEY", "")
-	}
 	var hdWalletSeedEncryptionKey []byte
 	if hdWalletSeedEncryptionKeyHex != "" {
 		key, err := hex.DecodeString(hdWalletSeedEncryptionKeyHex)
@@ -530,10 +564,10 @@ func Load(source Source) (*Config, error) {
 		Busha:                     loadCollectionProviderConfig(source, "BUSHA_TREASURY"),
 		HDWalletSeedEncryptionKey: hdWalletSeedEncryptionKey,
 		HDSeedPhraseEncrypted:     hdSeedPhraseEncrypted,
-		Bitcoin:                   loadChainConfig(source, "BITCOIN", 2),
-		Ethereum:                  loadChainConfig(source, "ETHEREUM", 12),
-		BSC:                       loadChainConfig(source, "BSC", 15),
-		Tron:                      loadChainConfig(source, "TRON", 19),
+		Bitcoin:                   loadChainConfig(source, "BITCOIN", 2, &errs),
+		Ethereum:                  loadChainConfig(source, "ETHEREUM", 12, &errs),
+		BSC:                       loadChainConfig(source, "BSC", 15, &errs),
+		Tron:                      loadChainConfig(source, "TRON", 19, &errs),
 		Watcher: WatcherConfig{
 			PollInterval: durationOrDefault(source, "WATCHER_POLL_INTERVAL", 30*time.Second, &errs),
 			MaxWatchAge:  durationOrDefault(source, "WATCHER_MAX_WATCH_AGE", 24*time.Hour, &errs),
@@ -652,6 +686,7 @@ func Load(source Source) (*Config, error) {
 		PortalAllowedOrigins:           portalAllowedOrigins,
 		Youverify:                      youverify,
 		NubanKYC:                       nubanKYC,
+		NubanBank:                      nubanBank,
 		RateEngine:                     rateEngine,
 		Treasury:                       treasury,
 		Session:                        session,
@@ -663,17 +698,41 @@ func Load(source Source) (*Config, error) {
 }
 
 // loadChainConfig reads an optional, disabled-by-default self-custody
-// chain's settings — minConfirmationsDefault matches v1's hardcoded
-// per-chain thresholds (BTC 2, ETH 12, BSC 15, TRX 19), now tunable
-// per-environment the same way HMAC_CLOCK_SKEW etc. already are.
-func loadChainConfig(source Source, prefix string, minConfirmationsDefault int) ChainConfig {
-	var errs []string // discarded: a malformed value here safely falls back to the default, same reasoning loadRateProviderConfig uses
-	return ChainConfig{
+// chain's settings. <PREFIX>_ENABLED and <PREFIX>_MIN_CONFIRMATIONS are
+// v2's own switches; minConfirmationsDefault matches v1's hardcoded
+// per-chain thresholds (BTC 2, ETH 12, BSC 15, TRX 19). The provider
+// credentials are read under v1's names (see ChainConfig), with v1's
+// defaults.
+func loadChainConfig(source Source, prefix string, minConfirmationsDefault int, errs *[]string) ChainConfig {
+	var ignored []string // a malformed MIN_CONFIRMATIONS safely falls back to the default, same reasoning loadRateProviderConfig uses
+	cc := ChainConfig{
 		Enabled:          boolOrDefault(source, prefix+"_ENABLED", false),
-		APIURL:           stringOrDefault(source, prefix+"_API_URL", ""),
-		APIKey:           stringOrDefault(source, prefix+"_API_KEY", ""),
-		MinConfirmations: intOrDefault(source, prefix+"_MIN_CONFIRMATIONS", minConfirmationsDefault, &errs),
+		MinConfirmations: intOrDefault(source, prefix+"_MIN_CONFIRMATIONS", minConfirmationsDefault, &ignored),
 	}
+	switch prefix {
+	case "BITCOIN":
+		cc.APIURL = stringOrDefault(source, "BLOCKSTREAM_API_URL", "")
+	case "ETHEREUM":
+		cc.APIURL = stringOrDefault(source, "ETHERSCAN_API_URL", "")
+		cc.APIKey = stringOrDefault(source, "ETHERSCAN_API_KEY", "")
+		cc.RPCURL = stringOrDefault(source, "ETHEREUM_RPC_URL", "https://eth.llamarpc.com")
+	case "BSC":
+		// Etherscan V2 serves BSC too, so v1 falls back to the Etherscan key.
+		cc.APIURL = stringOrDefault(source, "BSCSCAN_API_URL", "")
+		cc.APIKey = stringOrDefault(source, "BSCSCAN_API_KEY", stringOrDefault(source, "ETHERSCAN_API_KEY", ""))
+		cc.RPCURL = stringOrDefault(source, "BSC_RPC_URL", "https://bsc-dataseed.binance.org")
+	case "TRON":
+		cc.APIURL = stringOrDefault(source, "TRONGRID_API_URL", "")
+		cc.APIKey = stringOrDefault(source, "TRONGRID_API_KEY", "")
+	}
+	if cc.Enabled && cc.RPCURL != "" {
+		u, err := url.Parse(cc.RPCURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			// Never echo the URL: it may carry the provider key.
+			*errs = append(*errs, prefix+"_RPC_URL must be an http(s) URL")
+		}
+	}
+	return cc
 }
 
 // loadRateProviderConfig reads an optional, disabled-by-default external

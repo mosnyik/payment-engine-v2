@@ -77,6 +77,10 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	kh := &kycHandlers{kyc: stores.kyc}
 	protected.With(gateway.RequireExplicitPermission(gateway.PermissionKYCVerify)).Post("/kyc/verify", kh.verify)
 
+	// Bank account lookup (Nuban). Explicit permission only, same reason.
+	bkh := &bankHandlers{bank: stores.bank}
+	protected.With(gateway.RequireExplicitPermission(gateway.PermissionBanksResolve)).Post("/banks/resolve", bkh.resolve)
+
 	h := &adminHandlers{tenant: stores.tenant, compliance: stores.compliance, admin: stores.admin, session: stores.session, sandboxMode: cfg.SandboxMode}
 	bh := &adminBrowseHandlers{tenant: stores.tenant, corridor: stores.corridor, session: stores.session, admin: stores.admin, requestAudit: stores.audit}
 	sth := &settlementHandlers{settlement: stores.settlement}
@@ -248,14 +252,7 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 	versioned.Use(methodNotAllowedMiddleware(versioned))
 	versioned.Mount("/v2", r)
 
-	// Dev/staging-only: browse docs/openapi.yaml at /docs. Unversioned
-	// (it's tooling, not an API endpoint) and skipped in production since
-	// it reads the spec straight off disk rather than embedding it.
-	if !cfg.IsProduction() {
-		d := docsHandlers{}
-		versioned.Get("/docs", d.ui)
-		versioned.Get("/docs/openapi.yaml", d.spec)
-	}
+	registerDocs(versioned, cfg.IsProduction())
 
 	return versioned, nil
 }

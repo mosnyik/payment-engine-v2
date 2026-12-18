@@ -147,14 +147,12 @@ func configuredSeedKey() ([]byte, error) {
 		}
 		return nil, nil
 	}
-	for _, name := range []string{"HD_SEED_ENCRYPTION_KEY", "HD_WALLET_SEED_ENCRYPTION_KEY"} {
-		if v := os.Getenv(name); v != "" {
-			key, err := hex.DecodeString(v)
-			if err != nil || len(key) != 32 {
-				return nil, fmt.Errorf("adminctl: %s must be 32 bytes hex", name)
-			}
-			return key, nil
+	if v := os.Getenv("HD_SEED_ENCRYPTION_KEY"); v != "" {
+		key, err := hex.DecodeString(v)
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("adminctl: HD_SEED_ENCRYPTION_KEY must be 32 bytes hex")
 		}
+		return key, nil
 	}
 	return nil, nil
 }

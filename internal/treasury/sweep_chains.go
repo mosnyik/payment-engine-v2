@@ -3,7 +3,6 @@ package treasury
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +10,6 @@ import (
 	"math"
 	"math/big"
 	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -218,8 +215,11 @@ var gasTopUpAmount = map[wallet.Chain]decimal.Decimal{
 	wallet.Tron:     decimal.NewFromInt(20),
 }
 
+// evmSweepChain sweeps Ethereum/BSC addresses over JSON-RPC
+// (evm_rpc.go). Deposit detection stays on Etherscan (watcher.go), as in v1.
 type evmSweepChain struct {
-	api *etherscanClient
+	api   evmSweepAPI
+	chain wallet.Chain
 }
 
 // evmNativeSweepAmount is what a native sweep sends: the balance minus the
@@ -259,9 +259,9 @@ func (c *evmSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 		return sweepOutcome{TxHash: txHash, Amount: decimal.NewFromBigInt(amount, -18), Balance: balance}, nil
 	}
 
-	contract, ok := usdtContractAddress[c.api.chain]
+	contract, ok := usdtContractAddress[c.chain]
 	if !ok {
-		return sweepOutcome{}, fmt.Errorf("treasury: no usdt contract configured for %s", c.api.chain)
+		return sweepOutcome{}, fmt.Errorf("treasury: no usdt contract configured for %s", c.chain)
 	}
 	tokenRaw, err := c.api.TokenBalance(ctx, contract, req.Address)
 	if err != nil {
@@ -274,7 +274,7 @@ func (c *evmSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 	// Gas first: the token transfer is paid in the native coin.
 	need := new(big.Int).Mul(gasPrice.BigInt(), big.NewInt(evmTokenTransferGas))
 	if balanceWei.Cmp(need) < 0 {
-		target := decimal.Max(gasTopUpAmount[c.api.chain], decimal.NewFromBigInt(need, -18).Mul(decimal.NewFromInt(2)))
+		target := decimal.Max(gasTopUpAmount[c.chain], decimal.NewFromBigInt(need, -18).Mul(decimal.NewFromInt(2)))
 		topUp := target.Shift(18).BigInt()
 		topUp.Sub(topUp, balanceWei)
 		gasTx, err := c.topUp(ctx, req.GasKey, req.Address, topUp, gasPrice.BigInt())
@@ -288,15 +288,15 @@ func (c *evmSweepChain) sweep(ctx context.Context, req sweepRequest) (sweepOutco
 	if err != nil {
 		return sweepOutcome{}, err
 	}
-	tokenAmount := decimal.NewFromBigInt(tokenRaw, -usdtDecimals[c.api.chain])
+	tokenAmount := decimal.NewFromBigInt(tokenRaw, -usdtDecimals[c.chain])
 	return sweepOutcome{TxHash: txHash, Amount: tokenAmount, Balance: tokenAmount}, nil
 }
 
 func (c *evmSweepChain) topUp(ctx context.Context, gasKey *btcec.PrivateKey, to string, amountWei, gasPriceWei *big.Int) (string, error) {
 	if gasKey == nil {
-		return "", fmt.Errorf("treasury: no gas-funding key for %s", c.api.chain)
+		return "", fmt.Errorf("treasury: no gas-funding key for %s", c.chain)
 	}
-	gasAddr, err := wallet.DeriveAddressFromKey(gasKey, c.api.chain)
+	gasAddr, err := wallet.DeriveAddressFromKey(gasKey, c.chain)
 	if err != nil {
 		return "", err
 	}
@@ -306,7 +306,7 @@ func (c *evmSweepChain) topUp(ctx context.Context, gasKey *btcec.PrivateKey, to 
 	}
 	cost := new(big.Int).Add(amountWei, new(big.Int).Mul(gasPriceWei, big.NewInt(evmNativeTransferGas)))
 	if gasBalance.Shift(18).BigInt().Cmp(cost) < 0 {
-		return "", fmt.Errorf("%w: %s %s holds %s, needs %s", errGasWalletLow, c.api.chain, gasAddr, gasBalance, decimal.NewFromBigInt(cost, -18))
+		return "", fmt.Errorf("%w: %s %s holds %s, needs %s", errGasWalletLow, c.chain, gasAddr, gasBalance, decimal.NewFromBigInt(cost, -18))
 	}
 	return c.sendNative(ctx, gasKey, to, amountWei, gasPriceWei)
 }
@@ -324,7 +324,7 @@ func (c *evmSweepChain) sendToken(ctx context.Context, priv *btcec.PrivateKey, c
 }
 
 func (c *evmSweepChain) send(ctx context.Context, priv *btcec.PrivateKey, to string, value *big.Int, data []byte, gasLimit uint64, gasPriceWei *big.Int) (string, error) {
-	from, err := wallet.DeriveAddressFromKey(priv, c.api.chain)
+	from, err := wallet.DeriveAddressFromKey(priv, c.chain)
 	if err != nil {
 		return "", err
 	}
@@ -337,7 +337,7 @@ func (c *evmSweepChain) send(ctx context.Context, priv *btcec.PrivateKey, to str
 		return "", err
 	}
 	rawTx, _, err := wallet.BuildAndSignEVMTx(priv, wallet.EVMTxParams{
-		ChainID:              uint64(etherscanChainID[c.api.chain]),
+		ChainID:              uint64(etherscanChainID[c.chain]),
 		Nonce:                nonce,
 		MaxPriorityFeePerGas: gasPriceWei,
 		MaxFeePerGas:         gasPriceWei,
@@ -371,108 +371,6 @@ func (c *evmSweepChain) txState(ctx context.Context, txHash string) (sweepTxStat
 		return txPending, nil
 	}
 	return txNotFound, nil
-}
-
-// SendRawTransaction broadcasts a signed transaction through Etherscan's
-// proxy module (the API the rest of this client uses; it doesn't accept
-// JSON-RPC POSTs).
-func (c *etherscanClient) SendRawTransaction(ctx context.Context, rawTx []byte) (string, error) {
-	form := url.Values{
-		"chainid": {strconv.Itoa(etherscanChainID[c.chain])},
-		"module":  {"proxy"},
-		"action":  {"eth_sendRawTransaction"},
-		"hex":     {"0x" + hex.EncodeToString(rawTx)},
-		"apikey":  {c.apiKey},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL(), strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("treasury: etherscan send raw transaction: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("treasury: etherscan send raw transaction returned %d: %s", resp.StatusCode, body)
-	}
-	var parsed struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("treasury: parse etherscan send response: %s: %w", body, err)
-	}
-	if parsed.Error != nil {
-		return "", fmt.Errorf("treasury: %s rejected the transaction: %s", c.chain, parsed.Error.Message)
-	}
-	var txHash string
-	if err := json.Unmarshal(parsed.Result, &txHash); err != nil || !strings.HasPrefix(txHash, "0x") {
-		return "", fmt.Errorf("treasury: %s rejected the transaction: %s", c.chain, body)
-	}
-	return txHash, nil
-}
-
-// TokenBalance returns address's balance of an ERC20/BEP20 contract in the
-// token's smallest unit.
-func (c *etherscanClient) TokenBalance(ctx context.Context, contract, address string) (*big.Int, error) {
-	u := fmt.Sprintf("%s?chainid=%d&module=account&action=tokenbalance&contractaddress=%s&address=%s&tag=latest&apikey=%s",
-		c.baseURL(), etherscanChainID[c.chain], contract, address, c.apiKey)
-	var resp struct {
-		Status string `json:"status"`
-		Result string `json:"result"`
-	}
-	if err := c.getJSON(ctx, u, &resp); err != nil {
-		return nil, err
-	}
-	n, ok := new(big.Int).SetString(resp.Result, 10)
-	if !ok {
-		return nil, fmt.Errorf("treasury: parse token balance %q", resp.Result)
-	}
-	return n, nil
-}
-
-type evmReceipt struct {
-	Status      string `json:"status"`
-	BlockNumber string `json:"blockNumber"`
-}
-
-// TransactionReceipt returns txHash's receipt, or nil while it has none.
-func (c *etherscanClient) TransactionReceipt(ctx context.Context, txHash string) (*evmReceipt, error) {
-	u := fmt.Sprintf("%s?chainid=%d&module=proxy&action=eth_getTransactionReceipt&txhash=%s&apikey=%s",
-		c.baseURL(), etherscanChainID[c.chain], txHash, c.apiKey)
-	var resp struct {
-		Result json.RawMessage `json:"result"`
-	}
-	if err := c.getJSON(ctx, u, &resp); err != nil {
-		return nil, err
-	}
-	if len(resp.Result) == 0 || string(resp.Result) == "null" {
-		return nil, nil
-	}
-	var r evmReceipt
-	if err := json.Unmarshal(resp.Result, &r); err != nil {
-		return nil, fmt.Errorf("treasury: parse receipt %s: %w", resp.Result, err)
-	}
-	return &r, nil
-}
-
-// TransactionKnown reports whether the node knows txHash at all (pending
-// or mined).
-func (c *etherscanClient) TransactionKnown(ctx context.Context, txHash string) (bool, error) {
-	u := fmt.Sprintf("%s?chainid=%d&module=proxy&action=eth_getTransactionByHash&txhash=%s&apikey=%s",
-		c.baseURL(), etherscanChainID[c.chain], txHash, c.apiKey)
-	var resp struct {
-		Result json.RawMessage `json:"result"`
-	}
-	if err := c.getJSON(ctx, u, &resp); err != nil {
-		return false, err
-	}
-	return len(resp.Result) > 0 && string(resp.Result) != "null" && resp.Result[0] == '{', nil
 }
 
 // --- Tron (TronGrid REST for reads, gRPC for signing/broadcast) ---

@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/shopspring/decimal"
 
@@ -115,7 +116,7 @@ func run() error {
 
 	var sweeperDone sync.WaitGroup
 	if cfg.Treasury.Sweep.Enabled {
-		sweeper, closeSweeper, err := buildSweeper(cfg, treasuryStore, chainConfigs)
+		sweeper, closeSweeper, err := buildSweeper(ctx, cfg, treasuryStore, chainConfigs)
 		if err != nil {
 			return err
 		}
@@ -148,7 +149,7 @@ func run() error {
 
 // buildSweeper builds the sweeper and, when TRON_GRPC_ENDPOINT is set, the
 // Tron signing client it broadcasts with. The returned func closes it.
-func buildSweeper(cfg *config.Config, store *treasury.Store, chains map[wallet.Chain]treasury.ChainConfig) (*treasury.Sweeper, func(), error) {
+func buildSweeper(ctx context.Context, cfg *config.Config, store *treasury.Store, chains map[wallet.Chain]treasury.ChainConfig) (*treasury.Sweeper, func(), error) {
 	if !store.HDWalletEnabled() {
 		return nil, nil, errors.New("watcher: SWEEPER_ENABLED needs the HD wallet seed (HD_SEED_PHRASE_ENCRYPTED and HD_SEED_ENCRYPTION_KEY)")
 	}
@@ -178,6 +179,12 @@ func buildSweeper(cfg *config.Config, store *treasury.Store, chains map[wallet.C
 	}, chains, tron, nil)
 	if alerter := settlement.NewSweepAlerter(settlement.TelegramConfig(cfg.Settlement.Telegram)); alerter != nil {
 		sweeper.SetAlerter(alerter)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := sweeper.CheckRPC(checkCtx); err != nil {
+		closer()
+		return nil, nil, err
 	}
 	return sweeper, closer, nil
 }

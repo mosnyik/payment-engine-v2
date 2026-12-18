@@ -13,7 +13,8 @@ services:
   # the moment the server issues it (Postgres LISTEN/NOTIFY) and stops once
   # the deposit is confirmed or the address goes unpaid for
   # WATCHER_MAX_WATCH_AGE (default 24h). Needs the chain settings in .env:
-  # BITCOIN_ENABLED/BITCOIN_API_URL, ETHEREUM_*, BSC_*, TRON_*.
+  # <CHAIN>_ENABLED plus v1's provider variables (BLOCKSTREAM_API_URL,
+  # ETHERSCAN_*, BSCSCAN_*, ETHEREUM_RPC_URL, BSC_RPC_URL, TRONGRID_*).
   deposit-watcher:
     build:
       context: .

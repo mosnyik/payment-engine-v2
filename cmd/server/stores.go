@@ -9,6 +9,7 @@ import (
 
 	"github.com/sirfi/payment-engine-v2/internal/compliance"
 	"github.com/sirfi/payment-engine-v2/internal/corridor"
+	"github.com/sirfi/payment-engine-v2/internal/bank"
 	"github.com/sirfi/payment-engine-v2/internal/kyc"
 	"github.com/sirfi/payment-engine-v2/internal/ledger"
 	"github.com/sirfi/payment-engine-v2/internal/notification"
@@ -47,6 +48,7 @@ type appStores struct {
 	audit        *audit.Logger
 	ratelimit    *ratelimit.Limiter
 	kyc          *kyc.Service
+	bank         *bank.Service
 
 	// adminOIDC is nil unless ADMIN_OIDC_ISSUER_URL is configured — see
 	// buildRouter, which only registers the two admin OIDC routes when
@@ -205,8 +207,19 @@ func buildStores(ctx context.Context, cfg *config.Config, pool *db.Pool) (*appSt
 	}
 	kycService := kyc.New(pool, kycProvider, cfg.TenantSecretEncryptionKey)
 
+	// Bank account lookup: same pattern — simulated in sandbox, Nuban when
+	// NUBAN_API_KEY is set, else POST /v2/banks/resolve answers 503.
+	var bankResolver bank.Resolver
+	switch {
+	case cfg.SandboxMode:
+		bankResolver = bank.SandboxResolver{}
+	case cfg.NubanBank.Enabled():
+		bankResolver = bank.NewNubanResolver(cfg.NubanBank.APIURL, cfg.NubanBank.APIKey)
+	}
+
 	return &appStores{
 		kyc:          kycService,
+		bank:         bank.New(bankResolver),
 		tenant:       tenantStore,
 		compliance:   complianceStore,
 		admin:        adminStore,

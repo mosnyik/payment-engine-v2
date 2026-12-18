@@ -328,6 +328,64 @@ paths:
           content:
             application/json: { schema: { $ref: "#/components/schemas/Error" } }
 
+  /banks/resolve:
+    post:
+      tags: [tenant]
+      summary: Confirm a Nigerian bank account's name (Nuban lookup)
+      description: >
+        Looks a NUBAN account number up at the given bank and returns the
+        name the bank holds for it, so you can show your user whose account
+        they typed before creating a session. The API key must be explicitly
+        granted the banks:resolve permission (an unscoped key is refused).
+        Every lookup is billed. In SANDBOX_MODE the outcome is picked by the
+        account number's last digit: 0 not found (404), 9 provider
+        unavailable (503), anything else a match named
+        "SANDBOX ACCOUNT <last four digits>".
+      security: [{ tenantAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bank_code, account_number]
+              properties:
+                bank_code: { type: string, description: CBN bank code, 3 to 6 digits., example: "058" }
+                account_number: { type: string, description: 10-digit NUBAN., example: "0123456789" }
+      responses:
+        "200":
+          description: Account found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  account_number: { type: string, example: "0123456789" }
+                  account_name: { type: string, example: ADA OBI }
+                  bank_code: { type: string, example: "058" }
+                  bank_name: { type: string, description: The provider's name for the bank; may be empty., example: GTBank }
+        "400":
+          description: Invalid request (account_number not 10 digits, bank_code not 3-6 digits, unknown field)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "401":
+          description: Missing/invalid tenant credentials
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "403":
+          description: API key not granted banks:resolve
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: No such account at that bank
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "503":
+          description: Bank lookup not configured on this deployment, or the provider is temporarily unavailable
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
   /webhooks/settlement/{providerName}:
     post:
       tags: [webhooks]

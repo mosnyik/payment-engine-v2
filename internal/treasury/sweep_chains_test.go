@@ -8,7 +8,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -29,51 +28,84 @@ func testSeed(t *testing.T) *wallet.Seed {
 	return seed
 }
 
-// fakeEtherscan answers the Etherscan V2 calls the EVM sweep makes.
-// Balances are per address; sent records eth_sendRawTransaction calls.
-type fakeEtherscan struct {
-	mu        sync.Mutex
-	gasPrice  string // hex wei
-	balances  map[string]string
-	tokens    map[string]string
-	receipts  map[string]string // tx -> raw JSON result
-	knownTxs  map[string]bool
-	sent      []string
-	sendReply string
+// fakeRPC is an EVM JSON-RPC node answering the calls the sweep makes.
+// Balances are decimal wei per lower-cased address; sent records
+// eth_sendRawTransaction payloads.
+type fakeRPC struct {
+	mu         sync.Mutex
+	chainID    string // hex
+	gasPrice   string // hex wei
+	balances   map[string]string
+	tokens     map[string]string
+	receipts   map[string]string // tx -> raw JSON result
+	knownTxs   map[string]bool
+	sent       []string
+	sendReply  string // raw JSON-RPC response for eth_sendRawTransaction
+	nonceTags  []string
 }
 
-func (f *fakeEtherscan) handler(t *testing.T) http.HandlerFunc {
+func (f *fakeRPC) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		q := r.URL.Query()
-		if r.Method == http.MethodPost {
-			body, _ := io.ReadAll(r.Body)
-			q, _ = url.ParseQuery(string(body))
+		if r.Method != http.MethodPost {
+			t.Errorf("rpc call must be POST, got %s", r.Method)
 		}
-		addr := strings.ToLower(q.Get("address"))
-		switch q.Get("action") {
+		var req struct {
+			ID     json.RawMessage   `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("bad rpc body: %v", err)
+			return
+		}
+		str := func(i int) string {
+			var v string
+			_ = json.Unmarshal(req.Params[i], &v)
+			return v
+		}
+		reply := func(result string) { fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result) }
+		toHex := func(dec string) string {
+			n, _ := new(big.Int).SetString(valueOr(dec, "0"), 10)
+			return fmt.Sprintf("%q", "0x"+n.Text(16))
+		}
+		switch req.Method {
+		case "eth_chainId":
+			reply(fmt.Sprintf("%q", valueOr(f.chainID, "0x1")))
 		case "eth_gasPrice":
-			fmt.Fprintf(w, `{"result":%q}`, f.gasPrice)
-		case "balance":
-			fmt.Fprintf(w, `{"status":"1","result":%q}`, valueOr(f.balances[addr], "0"))
-		case "tokenbalance":
-			fmt.Fprintf(w, `{"status":"1","result":%q}`, valueOr(f.tokens[addr], "0"))
+			reply(fmt.Sprintf("%q", f.gasPrice))
+		case "eth_getBalance":
+			reply(toHex(f.balances[strings.ToLower(str(0))]))
+		case "eth_call":
+			var call struct{ Data string }
+			_ = json.Unmarshal(req.Params[0], &call)
+			if !strings.HasPrefix(call.Data, "0x70a08231") {
+				t.Errorf("unexpected eth_call data %s", call.Data)
+			}
+			addr := "0x" + call.Data[len(call.Data)-40:]
+			n, _ := new(big.Int).SetString(valueOr(f.tokens[strings.ToLower(addr)], "0"), 10)
+			reply(fmt.Sprintf("%q", fmt.Sprintf("0x%064x", n)))
 		case "eth_getTransactionCount":
-			fmt.Fprint(w, `{"result":"0x0"}`)
+			f.nonceTags = append(f.nonceTags, str(1))
+			reply(`"0x0"`)
 		case "eth_sendRawTransaction":
-			f.sent = append(f.sent, q.Get("hex"))
-			fmt.Fprint(w, valueOr(f.sendReply, `{"jsonrpc":"2.0","id":1,"result":"0xsent"}`))
+			f.sent = append(f.sent, str(0))
+			if f.sendReply != "" {
+				fmt.Fprint(w, f.sendReply)
+				return
+			}
+			reply(`"0xsent"`)
 		case "eth_getTransactionReceipt":
-			fmt.Fprintf(w, `{"result":%s}`, valueOr(f.receipts[q.Get("txhash")], "null"))
+			reply(valueOr(f.receipts[str(0)], "null"))
 		case "eth_getTransactionByHash":
-			if f.knownTxs[q.Get("txhash")] {
-				fmt.Fprint(w, `{"result":{"hash":"x"}}`)
+			if f.knownTxs[str(0)] {
+				reply(`{"hash":"x"}`)
 			} else {
-				fmt.Fprint(w, `{"result":null}`)
+				reply("null")
 			}
 		default:
-			t.Errorf("unexpected etherscan call %s", r.URL.String())
+			t.Errorf("unexpected rpc method %s", req.Method)
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}
@@ -86,10 +118,10 @@ func valueOr(v, def string) string {
 	return v
 }
 
-func evmTestChain(t *testing.T, chain wallet.Chain, f *fakeEtherscan) *evmSweepChain {
+func evmTestChain(t *testing.T, chain wallet.Chain, f *fakeRPC) *evmSweepChain {
 	srv := httptest.NewServer(f.handler(t))
 	t.Cleanup(srv.Close)
-	return &evmSweepChain{api: &etherscanClient{apiURL: srv.URL, apiKey: "k", chain: chain, client: srv.Client()}}
+	return &evmSweepChain{api: newEVMRPCClient(srv.URL, chain, srv.Client()), chain: chain}
 }
 
 func TestEVMSweep_NativeLeavesTheFee(t *testing.T) {
@@ -98,7 +130,7 @@ func TestEVMSweep_NativeLeavesTheFee(t *testing.T) {
 	from, _ := wallet.DeriveAddressFromKey(key, wallet.Ethereum)
 	dest, _ := wallet.DeriveAddress(seed, wallet.Ethereum, 0)
 
-	f := &fakeEtherscan{gasPrice: "0x4a817c800", balances: map[string]string{strings.ToLower(from): "1000000000000000000"}}
+	f := &fakeRPC{gasPrice: "0x4a817c800", balances: map[string]string{strings.ToLower(from): "1000000000000000000"}}
 	out, err := evmTestChain(t, wallet.Ethereum, f).sweep(context.Background(), sweepRequest{Key: key, Address: from, Asset: "ETH", Destination: dest})
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
@@ -116,7 +148,7 @@ func TestEVMSweep_NotEconomicalAndEmpty(t *testing.T) {
 	key, _ := seed.DerivePrivateKey(wallet.Ethereum, 6)
 	from, _ := wallet.DeriveAddressFromKey(key, wallet.Ethereum)
 
-	f := &fakeEtherscan{gasPrice: "0x4a817c800", balances: map[string]string{strings.ToLower(from): "800000000000000"}}
+	f := &fakeRPC{gasPrice: "0x4a817c800", balances: map[string]string{strings.ToLower(from): "800000000000000"}}
 	if _, err := evmTestChain(t, wallet.Ethereum, f).sweep(context.Background(), sweepRequest{Key: key, Address: from, Asset: "ETH", Destination: from}); err == nil || !strings.Contains(err.Error(), "not economical") {
 		t.Fatalf("expected not economical, got %v", err)
 	}
@@ -139,7 +171,7 @@ func TestEVMSweep_TokenTopsUpGasThenSweeps(t *testing.T) {
 	req := sweepRequest{Key: key, GasKey: gasKey, Address: from, Asset: "USDT", Destination: dest}
 
 	// BSC's USDT has 18 decimals: 25 USDT.
-	f := &fakeEtherscan{
+	f := &fakeRPC{
 		gasPrice: "0x3b9aca00", // 1 gwei
 		balances: map[string]string{strings.ToLower(gasAddr): "0"},
 		tokens:   map[string]string{strings.ToLower(from): "25000000000000000000"},
@@ -170,7 +202,7 @@ func TestEVMSweep_RejectedBroadcastIsAnError(t *testing.T) {
 	seed := testSeed(t)
 	key, _ := seed.DerivePrivateKey(wallet.Ethereum, 8)
 	from, _ := wallet.DeriveAddressFromKey(key, wallet.Ethereum)
-	f := &fakeEtherscan{
+	f := &fakeRPC{
 		gasPrice:  "0x4a817c800",
 		balances:  map[string]string{strings.ToLower(from): "1000000000000000000"},
 		sendReply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`,
@@ -181,7 +213,7 @@ func TestEVMSweep_RejectedBroadcastIsAnError(t *testing.T) {
 }
 
 func TestEVMTxState(t *testing.T) {
-	f := &fakeEtherscan{
+	f := &fakeRPC{
 		receipts: map[string]string{
 			"0xok":  `{"status":"0x1","blockNumber":"0x10"}`,
 			"0xbad": `{"status":"0x0","blockNumber":"0x10"}`,
@@ -193,6 +225,55 @@ func TestEVMTxState(t *testing.T) {
 		if got, err := chain.txState(context.Background(), tx); err != nil || got != want {
 			t.Fatalf("%s: got %s (%v), want %s", tx, got, err, want)
 		}
+	}
+}
+
+func TestEVMSweep_NonceCountsPending(t *testing.T) {
+	seed := testSeed(t)
+	key, _ := seed.DerivePrivateKey(wallet.Ethereum, 9)
+	from, _ := wallet.DeriveAddressFromKey(key, wallet.Ethereum)
+	f := &fakeRPC{gasPrice: "0x4a817c800", balances: map[string]string{strings.ToLower(from): "1000000000000000000"}}
+	if _, err := evmTestChain(t, wallet.Ethereum, f).sweep(context.Background(), sweepRequest{Key: key, Address: from, Asset: "ETH", Destination: from}); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if len(f.nonceTags) != 1 || f.nonceTags[0] != "pending" {
+		t.Fatalf("nonce must count mempool transactions (pending), got %v", f.nonceTags)
+	}
+}
+
+func TestSweeperCheckRPC(t *testing.T) {
+	newSweeper := func(f *fakeRPC) *Sweeper {
+		srv := httptest.NewServer(f.handler(t))
+		t.Cleanup(srv.Close)
+		return NewSweeper(nil, SweepConfig{}, map[wallet.Chain]ChainConfig{
+			wallet.BSC: {Enabled: true, RPCURL: srv.URL},
+		}, nil, srv.Client())
+	}
+	if err := newSweeper(&fakeRPC{chainID: "0x38"}).CheckRPC(context.Background()); err != nil {
+		t.Fatalf("BSC node on chain 56: %v", err)
+	}
+	err := newSweeper(&fakeRPC{chainID: "0x1"}).CheckRPC(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "BSC_RPC_URL") {
+		t.Fatalf("expected a wrong-network error naming BSC_RPC_URL, got %v", err)
+	}
+
+	// Unreachable: logged, not fatal.
+	srv := httptest.NewServer(http.NotFoundHandler())
+	dead := srv.URL
+	srv.Close()
+	s := NewSweeper(nil, SweepConfig{}, map[wallet.Chain]ChainConfig{wallet.Ethereum: {Enabled: true, RPCURL: dead}}, nil, nil)
+	if err := s.CheckRPC(context.Background()); err != nil {
+		t.Fatalf("unreachable node must not stop startup: %v", err)
+	}
+}
+
+func TestEVMRPCErrorsNeverCarryTheURL(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	dead := srv.URL + "/v2/SECRETKEY123"
+	srv.Close()
+	_, err := newEVMRPCClient(dead, wallet.Ethereum, http.DefaultClient).SuggestedGasPrice(context.Background())
+	if err == nil || strings.Contains(err.Error(), "SECRETKEY123") {
+		t.Fatalf("expected an error without the key, got %v", err)
 	}
 }
 
