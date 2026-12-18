@@ -243,16 +243,15 @@ func buildRouter(cfg *config.Config, stores *appStores) (chi.Router, error) {
 		admin.Get("/request-audit-log", bh.listRequestAuditLog)
 	})
 
-	// Every route above lives under /v2 — the whole app is versioned at
-	// this single mount point rather than per-route.
+	// Every route above lives under /v2.
 	versioned := chi.NewRouter()
 	// Wired before Mount so it runs first, ahead of every auth middleware
 	// (HMAC, admin, portal) — see methodNotAllowedMiddleware's doc comment
 	// for why that ordering matters, not just where it's convenient.
 	versioned.Use(methodNotAllowedMiddleware(versioned))
-	versioned.Mount("/v2", r)
-
+	// Keep Swagger's exact routes outside the gateway's HMAC and JSON-only CSP.
 	registerDocs(versioned, cfg.IsProduction())
+	versioned.Mount("/v2", r)
 
 	return versioned, nil
 }

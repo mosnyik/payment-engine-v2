@@ -138,7 +138,7 @@ All routes are versioned under `/v2`.
 
 Full OpenAPI 3.0 spec: [`docs/openapi.yaml`](docs/openapi.yaml) — hand-maintained, update it alongside any route change in `cmd/server/router.go`.
 
-Browse Swagger UI at [/docs](/docs) on the server (locally, http://localhost:3700/docs). The raw specification is at `/docs/openapi.yaml`. Both routes are unauthenticated.
+Browse Swagger UI at [/v2/docs](/v2/docs) on the server (locally, http://localhost:3700/v2/docs). The raw specification is at `/v2/docs/openapi.yaml`. Both routes are unauthenticated.
 
 With `APP_ENV=production` the server serves only [the public specification](docs/openapi-public.yaml). Update it separately when tenant-facing operations change. Other environments serve the full internal specification, so restrict access to those environments. For deployments outside Docker, include the appropriate YAML file in `docs/` under the server working directory.
 

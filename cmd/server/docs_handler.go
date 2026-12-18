@@ -12,8 +12,8 @@ func registerDocs(r chi.Router, production bool) {
 	if production {
 		specPath = "docs/openapi-public.yaml"
 	}
-	r.Get("/docs", docsUI)
-	r.Get("/docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/v2/docs", docsUI)
+	r.Get("/v2/docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
 		body, err := os.ReadFile(specPath)
 		if err != nil {
 			http.NotFound(w, r)
@@ -40,7 +40,7 @@ const swaggerUIPage = `<!DOCTYPE html>
   <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
   <script>
     SwaggerUIBundle({
-      url: "/docs/openapi.yaml",
+      url: "/v2/docs/openapi.yaml",
       dom_id: "#swagger-ui",
     });
   </script>
