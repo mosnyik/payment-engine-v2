@@ -3,32 +3,32 @@ package main
 import (
 	"net/http"
 	"os"
+
+	"github.com/go-chi/chi/v5"
 )
 
-// docsHandlers serves the hand-maintained OpenAPI spec (docs/openapi.yaml)
-// and a Swagger UI page to browse it — mounted outside /v2 since it isn't
-// a versioned API endpoint, and skipped entirely in production (see
-// buildRouter) since it reads the spec from disk rather than embedding it.
-type docsHandlers struct{}
-
-func (docsHandlers) spec(w http.ResponseWriter, r *http.Request) {
-	body, err := os.ReadFile("docs/openapi.yaml")
-	if err != nil {
-		writeErr(w, http.StatusNotFound, err)
-		return
+func registerDocs(r chi.Router, production bool) {
+	specPath := "docs/openapi.yaml"
+	if production {
+		specPath = "docs/openapi-public.yaml"
 	}
-	w.Header().Set("Content-Type", "application/yaml")
-	_, _ = w.Write(body)
+	r.Get("/docs", docsUI)
+	r.Get("/docs/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		body, err := os.ReadFile(specPath)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = w.Write(body)
+	})
 }
 
-func (docsHandlers) ui(w http.ResponseWriter, r *http.Request) {
+func docsUI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	_, _ = w.Write([]byte(swaggerUIPage))
 }
 
-// swaggerUIPage loads Swagger UI from a CDN rather than vendoring it —
-// this route is dev/staging tooling, not something bundled into the
-// production binary.
 const swaggerUIPage = `<!DOCTYPE html>
 <html>
 <head>

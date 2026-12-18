@@ -1,0 +1,538 @@
+openapi: 3.0.3
+info:
+  title: Payment Rail v2 API
+  description: >
+    Integrate payments, look up rates and receive signed webhook events.
+    Tenant requests require a signed request. See tenantAuth for the signing procedure.
+  version: "2.0"
+servers:
+  - url: /v2
+
+tags:
+  - name: public
+    description: Unauthenticated
+  - name: tenant
+    description: Tenant authentication with an API key and HMAC signature
+  - name: portal
+    description: Tenant self-service, portal session token (from /portal/verify)
+
+security: []
+
+paths:
+  /health:
+    get:
+      tags: [public]
+      summary: Liveness check
+      security: []
+      responses:
+        "200":
+          description: OK
+
+  /rate/{fiatCurrency}:
+    get:
+      tags: [public]
+      summary: Current published FX rate for a fiat currency
+      description: Returns the current published rate for a currency with an active corridor.
+      security: []
+      parameters:
+        - name: fiatCurrency
+          in: path
+          required: true
+          schema: { type: string, example: NGN }
+      responses:
+        "200":
+          description: Rate found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rate: { type: string, example: "1,650.00" }
+        "404":
+          description: No active corridor uses this currency, or no rate computed for it yet
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /sessions:
+    post:
+      tags: [tenant]
+      summary: Create a session (corridor lookup, compliance, rate lock, deposit instructions)
+      security: [{ tenantAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [crypto_asset, crypto_network, fiat_currency, fiat_amount]
+              properties:
+                crypto_asset: { type: string, example: USDT }
+                crypto_network: { type: string, example: TRC20 }
+                fiat_currency: { type: string, example: NGN }
+                fiat_amount: { type: string, example: "100.00" }
+                payout_destination:
+                  type: object
+                  description: >
+                    Opaque, provider-shaped payout destination. For NGN bank
+                    corridors (account_number + bank_code required) the
+                    account_number must be 10 digits and bank_code numeric,
+                    and the account is looked up with the bank before the
+                    session is created: an account the bank says doesn't
+                    exist is rejected (400). If the lookup service is
+                    unavailable the session is still created.
+                description:
+                  type: string
+                  maxLength: 255
+                  description: >
+                    Optional free-text note (trimmed). Returned on the
+                    session and the session.created webhook, and added to
+                    the payout bank narration (narration capped at 100
+                    characters).
+      responses:
+        "201":
+          description: Session created
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Session" } }
+        "400":
+          description: Corridor not supported, tenant not entitled, invalid or unverifiable payout destination, or description too long
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: >
+            code deposit_address_in_use — the tenant collects this asset into
+            its own wallet (merchant collection) and that wallet already has a
+            session waiting for payment. One session per wallet at a time, so
+            deposits can't be confused; retry once that session is paid or
+            expires.
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "422":
+          description: >
+            code merchant_wallet_not_configured — the tenant collects this
+            asset into its own wallet but has no valid wallet for the network.
+            Never falls back to a platform address.
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "401":
+          description: Missing/invalid tenant credentials
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /sessions/{sessionID}:
+    get:
+      tags: [tenant]
+      summary: Get a session
+      description: >
+        Returns 404 both when the session truly doesn't exist and when it
+        belongs to a different tenant — never 403.
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      responses:
+        "200":
+          description: Session found
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Session" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /sessions/{sessionID}/payout:
+    get:
+      tags: [tenant]
+      summary: What you owe for a session whose crypto you collected
+      description: >
+        Only for sessions with collection_mode "tenant": the
+        crypto is yours, so you pay the recipient and send our share (the
+        spread) to platform_share_account. Also announced by the
+        settlement.awaiting_tenant_payout webhook. 409 until the deposit is
+        confirmed, or for a session whose payout is ours.
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      responses:
+        "200":
+          description: The payout
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (code no_tenant_payout_waiting)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+    post:
+      tags: [tenant]
+      summary: Report your payout to the recipient
+      description: >
+        status "paid" (reference required: your transfer reference) settles
+        the session; reporting again is a 409. status "failed" (with a
+        reason) is recorded, ops are emailed, the
+        settlement.tenant_payout_failed webhook fires, and the payout stays
+        open for a later "paid".
+      security: [{ tenantAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/sessionID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [paid, failed] }
+                reference: { type: string, maxLength: 255 }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Recorded; returns the payout as it now stands
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/TenantPayout" } }
+        "400":
+          description: Bad report (unknown status, paid without a reference, too long)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Not found (or belongs to a different tenant)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "409":
+          description: No payout waiting on you (already settled, or not tenant-collected)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /kyc/verify:
+    post:
+      tags: [tenant]
+      summary: Verify a person's identity (KYC as a service)
+      description: >
+        Checks the name (and optionally date of birth) you were given against
+        the official record for a BVN, NIN, phone number or driver's licence.
+        Returns only whether each field matches, never the record itself.
+        The API key must be explicitly granted the kyc:verify permission
+        (an unscoped key is refused). Every successful lookup is billed.
+        In SANDBOX_MODE the outcome is picked by the ID number's last digit:
+        0 not_found, 1 no_match, 2 partial_match, 9 provider unavailable
+        (503), anything else match (send date_of_birth 1990-01-31 for a DOB
+        match).
+      security: [{ tenantAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id_type, id_number, first_name, last_name, consent]
+              properties:
+                id_type: { type: string, enum: [bvn, nin, phone, drivers_license] }
+                id_number:
+                  type: string
+                  description: >
+                    BVN/NIN: 11 digits. Phone: Nigerian number, 080..., 234...
+                    or +234... Driver's licence: letters and digits.
+                  example: "22233344455"
+                first_name: { type: string, example: Ada }
+                last_name: { type: string, example: Obi }
+                date_of_birth: { type: string, format: date, example: "1990-01-31", description: Optional. }
+                consent:
+                  type: boolean
+                  description: Must be true. You confirm the person agreed to this check (NDPA).
+      responses:
+        "200":
+          description: Check completed (including not_found)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  check_id: { type: string, format: uuid }
+                  id_type: { type: string, enum: [bvn, nin, phone, drivers_license] }
+                  result:
+                    type: string
+                    enum: [match, partial_match, no_match, not_found]
+                    description: >
+                      match: every field sent matches. partial_match: some
+                      match, others don't or can't be compared. no_match:
+                      neither name matches. not_found: no record for this ID.
+                  checks:
+                    type: object
+                    description: Per field, one of match, mismatch, not_checked, unavailable. Empty for not_found.
+                    properties:
+                      first_name: { type: string }
+                      last_name: { type: string }
+                      date_of_birth: { type: string }
+                  created_at: { type: string, format: date-time }
+        "400":
+          description: Invalid request (bad id_type or id_number format, missing name, consent not true, unknown field)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "401":
+          description: Missing/invalid tenant credentials
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "403":
+          description: API key not granted kyc:verify
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "503":
+          description: KYC not configured on this deployment, or the provider is temporarily unavailable
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /banks/resolve:
+    post:
+      tags: [tenant]
+      summary: Confirm a Nigerian bank account's name (Nuban lookup)
+      description: >
+        Looks a NUBAN account number up at the given bank and returns the
+        name the bank holds for it, so you can show your user whose account
+        they typed before creating a session. The API key must be explicitly
+        granted the banks:resolve permission (an unscoped key is refused).
+        Every lookup is billed. In SANDBOX_MODE the outcome is picked by the
+        account number's last digit: 0 not found (404), 9 provider
+        unavailable (503), anything else a match named
+        "SANDBOX ACCOUNT <last four digits>".
+      security: [{ tenantAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [bank_code, account_number]
+              properties:
+                bank_code: { type: string, description: "CBN bank code, 3 to 6 digits.", example: "058" }
+                account_number: { type: string, description: 10-digit NUBAN., example: "0123456789" }
+      responses:
+        "200":
+          description: Account found
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  account_number: { type: string, example: "0123456789" }
+                  account_name: { type: string, example: ADA OBI }
+                  bank_code: { type: string, example: "058" }
+                  bank_name: { type: string, description: The provider's name for the bank; may be empty., example: GTBank }
+        "400":
+          description: Invalid request (account_number not 10 digits, bank_code not 3-6 digits, unknown field)
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "401":
+          description: Missing/invalid tenant credentials
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "403":
+          description: API key not granted banks:resolve
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: No such account at that bank
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "503":
+          description: Bank lookup not configured on this deployment, or the provider is temporarily unavailable
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /portal/corridors:
+    get:
+      tags: [portal]
+      summary: "List active platform corridors with this tenant's entitlement state"
+      description: >
+        You can opt in to existing active corridors.
+      security: [{ portalAuth: [] }]
+      responses:
+        "200":
+          description: Corridors
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/PortalCorridor" }
+        "401":
+          description: Missing or invalid portal session
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /portal/corridors/{corridorID}:
+    post:
+      tags: [portal]
+      summary: "Enable or disable a corridor for this tenant (self-service onboarding step 5)"
+      description: >
+        Enabling requires an active tenant whose approved KYB declared the
+        corridor's fiat currency, and is refused if an admin disabled this
+        entitlement (only an admin can re-grant it). Disabling is always
+        allowed.
+      security: [{ portalAuth: [] }]
+      parameters:
+        - name: corridorID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [active]
+              properties:
+                active: { type: boolean }
+      responses:
+        "200":
+          description: Entitlement set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  active: { type: boolean }
+        "400":
+          description: "Missing active field, invalid corridor ID, tenant not active, or no approved KYB covers the corridor's currency"
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "403":
+          description: Disabled by an admin; only an admin can re-enable it
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+        "404":
+          description: Corridor not found or not active
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/Error" } }
+
+  /portal/webhook:
+    put:
+      tags: [portal]
+      summary: Set your webhook destination
+      description: |
+        Store the signing secret securely when it is first issued.
+        For each delivery, compute HMAC-SHA256 over the raw request body
+        using the webhook signing secret. Compare the lowercase hex digest
+        with X-Webhook-Signature in constant time before processing the event.
+      security: [{ portalAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, example: "https://example.com/payments" }
+      responses:
+        "200":
+          description: Webhook configured
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhook_url: { type: string, format: uri }
+                  webhook_signing_secret: { type: string, description: Only returned on initial issuance. }
+        "400":
+          description: Invalid request or webhook URL
+        "401":
+          description: Missing or invalid portal session
+
+components:
+  parameters:
+    sessionID:
+      name: sessionID
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  securitySchemes:
+    tenantAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Send X-API-Key, X-Timestamp (Unix milliseconds) and X-Signature.
+        Join the uppercase HTTP method, path including /v2 without the query,
+        timestamp and lowercase hex SHA-256 of the exact request body with
+        literal pipe characters (|). Hash an empty body for requests without a body.
+        X-Signature is the lowercase hex HMAC-SHA256 of this string using your
+        tenant HMAC secret. Sign on your server and keep the secret private.
+    portalAuth:
+      type: http
+      scheme: bearer
+      description: Portal session token obtained from GET /portal/verify (magic link).
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+
+    PortalCorridor:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        crypto_asset: { type: string }
+        crypto_network: { type: string }
+        fiat_currency: { type: string }
+        min_amount_fiat: { type: string, nullable: true }
+        max_amount_fiat: { type: string, nullable: true }
+        required_destination_fields: { type: array, items: { type: string } }
+        entitled: { type: boolean, description: "Enabled for this tenant" }
+        disabled_by_admin: { type: boolean, description: "An admin switched it off; only an admin can re-enable it" }
+
+    TenantPayout:
+      type: object
+      properties:
+        session_id: { type: string, format: uuid }
+        status: { type: string, enum: [awaiting_tenant_payout, settled] }
+        fiat_currency: { type: string }
+        payout_amount: { type: string, description: What you pay the session's recipient }
+        crypto_asset: { type: string }
+        crypto_amount: { type: string }
+        platform_share_amount: { type: string, description: Our spread payable to platform_share_account }
+        platform_share_estimated: { type: boolean, description: true when the market price behind the share was unavailable and estimated }
+        platform_share_account:
+          type: object
+          properties:
+            bank: { type: string }
+            account_number: { type: string }
+            account_name: { type: string }
+        updated_at: { type: string, format: date-time }
+    Session:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [compliance_hold, pending, deposit_confirmed, settling, settled, settlement_failed, reversed, reversal_resolved]
+        fiat_currency: { type: string }
+        fiat_amount: { type: string }
+        crypto_asset: { type: string }
+        crypto_network: { type: string }
+        deposit_reservation_id: { type: string, format: uuid, nullable: true }
+        description: { type: string, description: The tenant's note from creation; omitted when empty. }
+        payout_account_name:
+          type: string
+          description: Account name the bank returned when the payout destination was checked at creation; omitted when no live check ran.
+        collection_mode:
+          type: string
+          enum: [platform, merchant, tenant]
+          description: merchant when the deposit address is the tenant's own wallet (merchant collection) — settled by instruction to the merchant, never paid out by us.
+        deposit_instructions:
+          type: object
+          description: Persisted collection instructions, present after a session enters pending.
+          properties:
+            reservation_id: { type: string, format: uuid }
+            provider: { type: string, example: busha }
+            crypto_asset: { type: string, example: USDT }
+            crypto_network: { type: string, example: TRX }
+            address: { type: string }
+            address_tag: { type: string }
+            amount: { type: string, description: Exact crypto amount to send. }
+            expires_at: { type: string, format: date-time }
+        created_at: { type: string }
