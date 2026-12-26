@@ -27,16 +27,16 @@ func quidaxServer(t *testing.T, status int, body string) (*httptest.Server, *str
 	return s, &gotPath
 }
 
-func TestQuidax_UsesSellPrice(t *testing.T) {
+func TestQuidax_UsesBuyPrice(t *testing.T) {
 	s, gotPath := quidaxServer(t, http.StatusOK,
-		`{"status":"success","data":{"at":1,"market":"usdtngn","ticker":{"buy":"1540.10","sell":"1551.25","last":"1545.0"}}}`)
+		`{"status":"success","data":{"usdtngn":{"ticker":{"high":"1560","buy":1540.10,"sell":1551.25,"last":1545.0000000000000000},"at":1}}}`)
 
 	got, err := newQuidaxClient(s.URL+"/api/v1/").FetchUSDFiatRate(context.Background(), "NGN")
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if !got.Equal(decimal.RequireFromString("1551.25")) {
-		t.Fatalf("expected sell price 1551.25, got %s", got)
+	if !got.Equal(decimal.RequireFromString("1540.10")) {
+		t.Fatalf("expected buy price 1540.10, got %s", got)
 	}
 	if *gotPath != "/api/v1/markets/tickers/usdtngn" {
 		t.Fatalf("unexpected path %q", *gotPath)
@@ -50,8 +50,9 @@ func TestQuidax_Rejects(t *testing.T) {
 	}{
 		"non-200":        {http.StatusServiceUnavailable, `bad gateway`},
 		"status not ok":  {http.StatusOK, `{"status":"error","message":"market not found"}`},
-		"missing sell":   {http.StatusOK, `{"status":"success","data":{"ticker":{"buy":"1540"}}}`},
-		"zero sell":      {http.StatusOK, `{"status":"success","data":{"ticker":{"sell":"0.0"}}}`},
+		"missing buy":    {http.StatusOK, `{"status":"success","data":{"usdtngn":{"ticker":{"sell":1540}}}}`},
+		"zero buy":       {http.StatusOK, `{"status":"success","data":{"usdtngn":{"ticker":{"buy":0.0}}}}`},
+		"unknown market": {http.StatusOK, `{"status":"success","data":{}}`},
 		"malformed json": {http.StatusOK, `<html>`},
 	}
 	for name, tc := range cases {

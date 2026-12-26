@@ -1,7 +1,7 @@
 // Command ratefetcher is a standalone service, deployed as its own
 // container independent of cmd/server (no shared process, no startup-order
 // dependency on it — only on Postgres being reachable). It fetches the
-// USD/<fiat> rate from Quidax's usdt<fiat> ticker sell price (quidax.go) on a
+// USD/<fiat> rate from Quidax's usdt<fiat> ticker buy price (quidax.go) on a
 // fixed interval, falling back to CoinMarketCap (coinmarketcap.go) only when
 // Quidax fails, and persists it into provider_rates via
 // rate.UpsertProviderRate — the same table/upsert path the main app's own
@@ -64,7 +64,7 @@ func loadConfig() (config, error) {
 
 	return config{
 		databaseURL:  databaseURL,
-		quidaxAPIURL: stringOrDefault("QUIDAX_API_URL", "https://app.quidax.io/api/v1"),
+		quidaxAPIURL: stringOrDefault("QUIDAX_API_URL", "https://openapi.quidax.io/exchange-open-api/api/v1"),
 		// CoinMarketCap is only the fallback now, so its key is optional
 		// here (cmd/server still requires the same key for asset pricing).
 		coinMarketCapAPIURL: stringOrDefault("COINMARKETCAP_API_URL", "https://pro-api.coinmarketcap.com"),
@@ -250,7 +250,7 @@ type fetcher struct {
 	fiatCurrency string
 }
 
-// fetchOnce stores Quidax's sell price as the "quidax" provider row. When
+// fetchOnce stores Quidax's buy price as the "quidax" provider row. When
 // Quidax fails it stores CoinMarketCap's rate as the "coinmarketcap" row
 // instead and records the failure (with what the fallback did) for the
 // email digest. On Quidax success the fallback row is deleted, so it can't
@@ -267,7 +267,7 @@ func (f *fetcher) fetchOnce(ctx context.Context) {
 		if err := f.store.Delete(ctx, rate.ProviderCoinMarketCap, f.fiatCurrency); err != nil {
 			log.Printf("ratefetcher: clear %s coinmarketcap fallback rate: %v", f.fiatCurrency, err)
 		}
-		log.Printf("ratefetcher: %s/USD = %s (quidax sell)", f.fiatCurrency, quidaxRate)
+		log.Printf("ratefetcher: %s/USD = %s (quidax buy)", f.fiatCurrency, quidaxRate)
 		return
 	}
 
