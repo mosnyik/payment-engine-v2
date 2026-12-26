@@ -32,7 +32,7 @@ var (
 const ProviderCoinMarketCap = "coinmarketcap"
 
 // ProviderQuidax names the provider_rates rows cmd/ratefetcher writes from
-// Quidax's usdt<fiat> ticker sell price — the primary rate source.
+// Quidax's usdt<fiat> ticker buy price — the primary rate source.
 // ProviderCoinMarketCap rows are now only written while Quidax is failing,
 // and deleted again on Quidax's next success (see DeleteProviderRate).
 const ProviderQuidax = "quidax"
